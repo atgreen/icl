@@ -2376,12 +2376,17 @@ Example: ,ai-cli          - Show current setting and available CLIs
 (define-command notebook (&optional path)
   "Open a notebook in the browser, starting browser mode if needed.
 Example: ,notebook            - open a new, empty notebook
-         ,notebook foo.iclnb  - open an existing notebook file"
-  (let ((nb (if (and path (probe-file path))
-                (load-notebook path)
-                (let ((n (make-notebook :path path)))
-                  (notebook-add-cell n :kind :code :source "")
-                  n))))
+         ,notebook foo.iclnb  - open an existing notebook file
+         ,notebook data.csv   - open a new notebook that loads a data file
+         ,notebook https://example.com/demo.iclnb
+                              - preview a notebook from a URL (runs nothing)"
+  (let ((nb (handler-case
+                (if (and path (notebook-url-p path))
+                    (notebook-open-url path)
+                    (notebook-for-path path))
+              (error (e)
+                (format t "~&; ~A~%" e)
+                (return-from cmd-notebook nil)))))
     (setf *current-notebook* nb)
     (cond
       (*repl-resource*

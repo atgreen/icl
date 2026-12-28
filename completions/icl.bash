@@ -25,6 +25,15 @@ _icl_completions() {
             COMPREPLY=($(compgen -f -X '!*.lisp' -- "${cur}") $(compgen -f -X '!*.lsp' -- "${cur}") $(compgen -d -- "${cur}"))
             return
             ;;
+        --notebook)
+            # Notebooks and data files ICL has templates for
+            COMPREPLY=($(compgen -f -X '!*.@(iclnb|csv|tsv)' -- "${cur}") $(compgen -d -- "${cur}"))
+            return
+            ;;
+        --output|-o)
+            COMPREPLY=($(compgen -f -X '!*.iclnb' -- "${cur}") $(compgen -d -- "${cur}"))
+            return
+            ;;
         --connect|--mcp-server)
             # Suggest common host:port patterns
             COMPREPLY=($(compgen -W "localhost:4005 127.0.0.1:4005" -- "${cur}"))

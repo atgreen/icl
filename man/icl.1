@@ -27,6 +27,27 @@ Load a Lisp file before starting the REPL.
 Start with the browser interface instead of the terminal REPL. Opens a
 web-based UI with rich visualizations for data inspection.
 .TP
+.BR \-\-notebook " [\fIFILE\fR|\fIURL\fR]"
+Start the browser interface with a notebook open. With no argument, a new
+notebook is created in the notebook folder. An
+.I .iclnb
+file opens as is; a data file such as
+.I .csv
+or
+.I .tsv
+opens as a new notebook that loads it; an http(s) URL opens as a read-only
+preview that runs nothing until it is trusted. Notebooks save themselves,
+with their outputs, shortly after each change.
+.TP
+.B \-\-execute
+With \-\-notebook, run the notebook headlessly and save the result.
+.TP
+.BR \-\-param " \fINAME=VALUE\fR"
+With \-\-execute, set a notebook parameter. May be repeated.
+.TP
+.BR \-o ", " \-\-output " \fIFILE\fR"
+With \-\-execute, where to save the result (default: the input notebook).
+.TP
 .BR \-v ", " \-\-verbose
 Show verbose startup information including backend connection details.
 .TP
@@ -169,6 +190,11 @@ Load an ASDF system (also: ,ql).
 .B ,browser
 Open/manage the browser interface.
 .TP
+.B ,notebook \fI[FILE|URL]\fR
+Open a browser notebook: a new one, an
+.I .iclnb
+file, a data file (through its template), or a read-only preview of a URL.
+.TP
 .B ,viz \fIEXPR\fR
 Visualize data in the browser.
 .TP
@@ -220,6 +246,14 @@ Cache directory for SBCL images and other cached data.
 .TP
 .I ~/.icl_history
 Persistent command history file.
+.TP
+.I $XDG_DATA_HOME/icl/notebooks/
+Default folder for new notebooks and uploaded files (usually
+.IR ~/.local/share/icl/notebooks/ ).
+Change it with
+.B (setf icl:*notebook-directory* #p\(dq...\(dq)
+in
+.IR ~/.iclrc .
 .SH ENVIRONMENT
 .TP
 .B COLORFGBG
@@ -256,6 +290,12 @@ Start with browser interface:
 .PP
 .RS
 .B icl --browser
+.RE
+.PP
+Open a notebook that loads a CSV file:
+.PP
+.RS
+.B icl --notebook sales.csv
 .RE
 .PP
 Use CCL instead of SBCL:

@@ -15,6 +15,120 @@ let notebookCellSeq = 0;
 let nbPanel = null;   // the live NotebookPanel, for message handlers
 function nbNewCellId() { return 'nbcell-' + (++notebookCellSeq); }
 
+// ── Saving: a small state machine, kept free of the DOM so it can be tested ──
+//
+// The notebook is "dirty" from the first edit until the backend confirms a save
+// that included that edit. Each save carries a saveId the backend echoes in
+// notebook-saved / notebook-error, so a reply is matched to its request. Edits
+// made while a save is in flight keep the notebook dirty and trigger another
+// save. A failed save stays dirty and retries with exponential backoff.
+class NbSaveTracker {
+  constructor(opts) {
+    this.send = opts.send;                    // (saveId) => void: write the notebook
+    this.canSave = opts.canSave || (() => true);
+    this.onChange = opts.onChange || (() => {});
+    this.schedule = opts.schedule || ((fn, ms) => setTimeout(fn, ms));
+    this.cancel = opts.cancel || ((t) => clearTimeout(t));
+    this.debounceMs = opts.debounceMs != null ? opts.debounceMs : 2000;
+    this.maxBackoffMs = opts.maxBackoffMs || 60000;
+    this.dirty = false;
+    this.editSeq = 0;          // bumps on every edit
+    this.saveSeq = 0;          // last saveId handed out
+    this.inflight = null;      // { id, editSeq } of the save awaiting a reply
+    this.error = null;         // message of the last failed save, or null
+    this.backoffMs = 0;
+    this.timer = null;
+  }
+  state() {
+    if (this.inflight) return 'saving';
+    if (this.error) return 'error';
+    return this.dirty ? 'unsaved' : 'saved';
+  }
+  busy() { return this.dirty || !!this.inflight; }
+  _arm(ms) {
+    if (this.timer) this.cancel(this.timer);
+    this.timer = this.schedule(() => { this.timer = null; this.saveNow(); }, ms);
+  }
+  markDirty() {
+    this.dirty = true;
+    this.editSeq++;
+    if (!this.error) this._arm(this.debounceMs);   // while failing, the retry timer rules
+    this.onChange(this.state());
+  }
+  saveNow() {
+    if (this.timer) { this.cancel(this.timer); this.timer = null; }
+    if (this.inflight || !this.canSave()) return false;
+    const id = ++this.saveSeq;
+    this.inflight = { id, editSeq: this.editSeq };
+    this.onChange(this.state());
+    this.send(id);
+    return id;
+  }
+  onSaved(id) {
+    if (!this.inflight || this.inflight.id !== id) return;
+    const savedSeq = this.inflight.editSeq;
+    this.inflight = null;
+    this.error = null;
+    this.backoffMs = 0;
+    if (savedSeq === this.editSeq) this.dirty = false;
+    else this._arm(this.debounceMs);                // edited meanwhile: save again
+    this.onChange(this.state());
+  }
+  onError(id, message) {
+    if (!this.inflight || this.inflight.id !== id) return;
+    this.inflight = null;
+    this.error = message || 'save failed';
+    this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs ? this.backoffMs * 2 : 2000);
+    this._arm(this.backoffMs);
+    this.onChange(this.state());
+  }
+  dispose() { if (this.timer) this.cancel(this.timer); this.timer = null; }
+}
+
+// Messages a read-only preview (a notebook opened from a URL) must never send:
+// anything that runs code in the backend.
+const NB_PREVIEW_BLOCKED = new Set(['run-cell', 'widget-set', 'notebook-restart']);
+function nbPreviewAllows(type, preview) { return !preview || !NB_PREVIEW_BLOCKED.has(type); }
+
+// Output kinds a preview renders. The rest (HTML, SVG, diagrams, charts,
+// widgets) could run script or fetch URLs, so they wait until it is trusted.
+const NB_PREVIEW_SAFE_KINDS = new Set(['value', 'stdout', 'error', 'markdown', 'table',
+                                       'hash-table', 'json', 'arrow', 'omitted']);
+function nbPreviewRenders(o) {
+  if (NB_PREVIEW_SAFE_KINDS.has(o.kind)) return true;
+  return o.kind === 'image' && typeof o.payload === 'string' && /^data:image\//.test(o.payload);
+}
+
+// A link target that is safe to put in href="...": http(s), mailto, an anchor
+// or a relative path. Anything else (javascript:, data:, ...) becomes '#'.
+function nbSafeHref(url) {
+  const u = String(url).trim();
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(u);
+  if (scheme && !/^(https?|mailto)$/i.test(scheme[1])) return '#';
+  return u.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// Base64 of an ArrayBuffer, in chunks (String.fromCharCode has an argument limit).
+function nbArrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+// Outputs bigger than this are not even sent with a save (the backend applies
+// its own, smaller, configurable cap when it writes the file).
+const NB_MAX_SENT_OUTPUT_CHARS = 8 * 1024 * 1024;
+function nbOutputsForSave(outputs) {
+  return (outputs || []).map(o => {
+    const n = JSON.stringify(o).length;
+    return n <= NB_MAX_SENT_OUTPUT_CHARS ? o :
+      { kind: 'omitted', payload: 'Output omitted from the saved file (' + Math.ceil(n / 1024) +
+        ' KB). Re-run the cell to see it.' };
+  });
+}
+
 // ── ICL editor (xterm) messages ──
 
 function handleCellTerm(msg) {
@@ -129,8 +243,14 @@ function nbWireSymbolInteraction(term, containerEl) {
 function openNotebookPanel(msg) {
   const panelId = 'notebook';
   if (!dockviewApi) return;
+  // Replacing the open notebook: write its unsaved changes first. (The UI's
+  // New/Open/Upload ask before getting here; this covers ,notebook from the REPL.)
+  if (nbPanel && nbPanel._saves && nbPanel._saves.dirty && nbPanel._canSave()) {
+    nbPanel._writeNotebook(nbPanel._path, null, { quick: true });
+  }
   const existing = dockviewApi.getPanel(panelId);
   if (existing) { dockviewApi.removePanel(existing); }
+  notebookCells.clear();
   // Open as a tab in the main (terminal) group so the notebook fills the
   // large area, with the REPL Console one tab away.
   const hasTerminal = !!dockviewApi.getPanel('terminal');
@@ -138,7 +258,9 @@ function openNotebookPanel(msg) {
     id: panelId,
     component: 'notebook',
     title: msg.title ? ('Notebook: ' + msg.title) : 'Notebook',
-    params: { title: msg.title, path: msg.path, cells: msg.cells || [] },
+    params: { title: msg.title, path: msg.path, cells: msg.cells || [],
+              preview: !!msg.preview, source: msg.source || '',
+              defaultPath: msg.defaultPath || '', notebookDir: msg.notebookDir || '' },
     position: hasTerminal ? { referencePanel: 'terminal' } : undefined
   });
   const p = dockviewApi.getPanel(panelId);
@@ -148,7 +270,10 @@ function openNotebookPanel(msg) {
 function handleCellResult(msg) {
   const entry = notebookCells.get(msg.cellId);
   if (!entry) return;
-  nbRenderOutputs(entry.outputEl, msg.outputs || []);
+  entry.outputs = msg.outputs || [];
+  entry.execCount = msg.execCount || null;
+  nbRenderOutputs(entry.outputEl, entry.outputs);
+  if (nbPanel) nbPanel._markDirty();     // outputs are part of the saved notebook
   if (entry.execEl) {
     entry.execEl.textContent = msg.execCount ? ('[' + msg.execCount + ']') : '';
     entry.execEl.style.color = '';   // clear the running indicator colour
@@ -202,16 +327,30 @@ function nbFmtDuration(ms) {
 }
 
 function handleNotebookSaved(msg) {
+  // A notebook save (it has a saveId) shows in the toolbar; autosave would
+  // otherwise flood the REPL. Exports still report in the terminal.
+  if (msg.saveId != null) {
+    if (nbPanel && nbPanel._saves) nbPanel._saves.onSaved(msg.saveId);
+    return;
+  }
   if (typeof terminal !== 'undefined' && terminal) {
     terminal.write('\r\n; Notebook saved to ' + msg.path + '\r\n');
   }
 }
 
 function handleNotebookError(msg) {
+  if (msg.saveId != null && nbPanel && nbPanel._saves) {
+    nbPanel._saves.onError(msg.saveId, msg.message);
+    return;
+  }
+  if (msg.context === 'open' && nbPanel) nbPanel._flash('Could not open: ' + msg.message, true);
   if (typeof terminal !== 'undefined' && terminal) {
     terminal.write('\r\n; Notebook error: ' + msg.message + '\r\n');
   }
 }
+
+// The backend's answer to notebook-list: show the Open dialog's file list.
+function handleNotebookFiles(msg) { if (nbPanel) nbPanel._showOpenList(msg); }
 
 function handleNotebookRestarted(msg) {
   // Fresh image: clear the execution-count badges.
@@ -249,7 +388,8 @@ function nbMarkdownInline(t) {
     .replace(/`([^`]+)`/g, '<code style="background:var(--bg-tertiary);padding:1px 4px;border-radius:3px;">$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (m, text, url) =>
+      '<a href="' + nbSafeHref(url) + '" target="_blank" rel="noopener noreferrer">' + text + '</a>');
   return out.replace(/ M(\d+) /g, (m, i) => math[+i]);
 }
 
@@ -695,7 +835,13 @@ function nbRenderOutputs(outEl, outputs) {
   if (!outputs || outputs.length === 0) { outEl.style.display = 'none'; return; }
   outEl.style.display = 'block';
   const hasRich = outputs.some(o => NB_RICH_KINDS.has(o.kind));
+  const preview = !!(nbPanel && nbPanel._preview);
   for (const o of outputs) {
+    if (preview && !nbPreviewRenders(o)) {
+      nbRenderTextBlob(outEl, { kind: 'omitted',
+        payload: '[' + o.kind + ' output hidden: trust this notebook to show it]' });
+      continue;
+    }
     if (o.kind === 'widget') { nbRenderWidget(outEl, o); }
     else if (NB_RICH_KINDS.has(o.kind)) { nbRenderRich(outEl, o); }
     else if (hasRich && o.kind === 'value') { nbRenderValueToggle(outEl, o.payload); }
@@ -727,6 +873,7 @@ function nbRenderWidget(outEl, o) {
   const wrap = outEl.closest && outEl.closest('[data-cell-id]');
   const cellId = wrap ? wrap.dataset.cellId : null;
   const send = (val) => {
+    if (nbPanel && nbPanel._preview) return;
     ws.send(JSON.stringify({ type: 'widget-set', symbol: o.symbol, value: val }));
     nbReactToWidget(o.symbol, cellId);
   };
@@ -793,24 +940,199 @@ class NotebookPanel {
     const p = params.params || {};
     this._path = p.path || null;
     this._title = p.title || 'Untitled';
-    this._dirty = false;
+    this._preview = !!p.preview;          // opened from a URL: runs nothing until trusted
+    this._source = p.source || '';
+    this._defaultPath = p.defaultPath || '';
+    this._notebookDir = p.notebookDir || '';
     this._selected = null;
     this._dPending = false;
+    // Autosave: about 2 s after the last edit, confirmed by the backend.
+    this._saves = new NbSaveTracker({
+      send: (id) => this._writeNotebook(this._path, id),
+      canSave: () => this._canSave(),
+      onChange: () => this._renderSaveState()
+    });
     let cells = p.cells && p.cells.length ? p.cells : [{ kind: 'code', source: '', outputs: [] }];
     this._build(cells);
     // Command-mode key handling: the panel is focusable and, when no cell
     // editor is active, keys drive cell selection/insertion/deletion.
     this._element.tabIndex = -1;
     this._element.addEventListener('keydown', (e) => this._onKeyDown(e));
-    // Autosave every 30s once the notebook has a path.
-    if (!this._autosaveTimer) {
-      this._autosaveTimer = setInterval(() => {
-        if (this._dirty && this._path) this._writeNotebook(this._path);
-      }, 30000);
+    // Drop a .iclnb or a data file anywhere on the notebook to open it.
+    this._element.addEventListener('dragover', (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        e.preventDefault(); e.dataTransfer.dropEffect = 'copy';
+        this._element.style.outline = '2px dashed var(--accent,#4098ff)';
+      }
+    });
+    this._element.addEventListener('dragleave', (e) => {
+      if (e.target === this._element) this._element.style.outline = '';
+    });
+    this._element.addEventListener('drop', (e) => {
+      this._element.style.outline = '';
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length) { e.preventDefault(); this._uploadFile(files[0]); }
+    });
+  }
+
+  dispose() {
+    if (this._saves) this._saves.dispose();
+    if (nbPanel === this) nbPanel = null;
+  }
+
+  // A preview has no file of its own until it is trusted.
+  _canSave() { return !this._preview && !!this._path; }
+
+  // Send a message to the backend, except what a preview must never send.
+  _send(msg) {
+    if (!nbPreviewAllows(msg.type, this._preview)) return false;
+    ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  _markDirty() { if (this._saves && !this._preview) this._saves.markDirty(); }
+
+  // Toolbar status: where the notebook saves, and whether it has.
+  _renderSaveState() {
+    const el = this._dirtyEl;
+    if (!el) return;
+    const st = this._preview ? 'preview' : (this._saves ? this._saves.state() : 'saved');
+    const label = { saved: 'Saved', unsaved: '● Unsaved', saving: 'Saving…',
+                    error: '⚠ Not saved (retrying)', preview: 'Preview' }[st];
+    el.textContent = label;
+    el.style.color = st === 'error' ? '#e06c75' : (st === 'saved' ? 'var(--fg-secondary)' : 'var(--accent,#4098ff)');
+    el.title = (this._path ? this._path : 'No file yet') +
+      (st === 'error' && this._saves.error ? '\n' + this._saves.error : '');
+  }
+
+  // A short message in the toolbar (e.g. an open error).
+  _flash(text, isError) {
+    if (!this._msgEl) return;
+    this._msgEl.textContent = text;
+    this._msgEl.style.color = isError ? '#e06c75' : 'var(--fg-secondary)';
+    clearTimeout(this._msgTimer);
+    this._msgTimer = setTimeout(() => { if (this._msgEl) this._msgEl.textContent = ''; }, 8000);
+  }
+
+  // Ask before replacing a notebook with unsaved changes.
+  _okToReplace() {
+    if (!this._saves || !this._saves.busy()) return true;
+    return window.confirm('This notebook has unsaved changes. Open another one anyway?\n' +
+      '(The changes will be saved first if possible.)');
+  }
+
+  _newNotebook() { if (this._okToReplace()) ws.send(JSON.stringify({ type: 'notebook-new' })); }
+
+  // Open dialog: a path field plus the notebooks and data files the backend lists.
+  _openDialog() {
+    if (!this._okToReplace()) return;
+    const old = document.getElementById('nb-open-overlay');
+    if (old) old.remove();
+    const ov = document.createElement('div');
+    ov.id = 'nb-open-overlay';
+    ov.style.cssText = 'position:fixed;top:60px;left:50%;transform:translateX(-50%);width:520px;max-height:70vh;' +
+      'overflow:auto;z-index:1000;background:var(--bg-secondary);border:1px solid var(--border);border-radius:6px;' +
+      'box-shadow:0 4px 16px rgba(0,0,0,0.3);font:13px system-ui,sans-serif;padding:10px;';
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;gap:6px;margin-bottom:8px;';
+    const input = document.createElement('input');
+    input.placeholder = 'Path or https:// URL of a notebook or data file';
+    input.style.cssText = 'flex:1;padding:4px 6px;';
+    const go = () => {
+      const v = input.value.trim();
+      if (!v) return;
+      ov.remove();
+      ws.send(JSON.stringify({ type: 'notebook-open', path: v }));
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); go(); }
+      else if (e.key === 'Escape') ov.remove();
+    });
+    row.appendChild(input);
+    row.appendChild(this._button('Open', go, 'Open this path or URL'));
+    row.appendChild(this._button('Upload…', () => { ov.remove(); this._pickUpload(); }, 'Upload a file from this computer'));
+    row.appendChild(this._button('✕', () => ov.remove(), 'Close'));
+    ov.appendChild(row);
+    const list = document.createElement('div');
+    list.className = 'nb-open-list';
+    list.textContent = 'Loading…';
+    list.style.color = 'var(--fg-secondary)';
+    ov.appendChild(list);
+    document.body.appendChild(ov);
+    input.focus();
+    ws.send(JSON.stringify({ type: 'notebook-list' }));
+  }
+
+  _showOpenList(msg) {
+    const ov = document.getElementById('nb-open-overlay');
+    const list = ov && ov.querySelector('.nb-open-list');
+    if (!list) return;
+    list.innerHTML = '';
+    list.style.color = '';
+    const files = msg.files || [];
+    if (!files.length) {
+      list.textContent = 'No notebooks or data files in ' + (msg.dir || 'the notebook folder') +
+        ' or the current directory yet.';
+      list.style.color = 'var(--fg-secondary)';
+      return;
+    }
+    for (const f of files) {
+      const a = document.createElement('div');
+      a.style.cssText = 'padding:3px 6px;cursor:pointer;border-radius:3px;display:flex;gap:8px;';
+      a.title = f.path;
+      const icon = document.createElement('span');
+      icon.textContent = f.kind === 'notebook' ? '📓' : '📄';
+      const name = document.createElement('span');
+      name.textContent = f.name; name.style.flex = '1';
+      const dir = document.createElement('span');
+      dir.textContent = f.dir; dir.style.cssText = 'color:var(--fg-secondary);font-size:11px;';
+      a.appendChild(icon); a.appendChild(name); a.appendChild(dir);
+      a.addEventListener('mouseenter', () => { a.style.background = 'var(--bg-tertiary)'; });
+      a.addEventListener('mouseleave', () => { a.style.background = ''; });
+      a.addEventListener('click', () => {
+        ov.remove();
+        ws.send(JSON.stringify({ type: 'notebook-open', path: f.path }));
+      });
+      list.appendChild(a);
     }
   }
 
-  _markDirty() { this._dirty = true; if (this._dirtyEl) this._dirtyEl.textContent = '●'; }
+  _pickUpload() {
+    if (!this._okToReplace()) return;
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = '.iclnb,.csv,.tsv';
+    inp.addEventListener('change', () => { if (inp.files && inp.files[0]) this._uploadFile(inp.files[0], true); });
+    inp.click();
+  }
+
+  // Send a file to the backend, which stores it in the notebook folder and
+  // opens it (an .iclnb as itself, a data file through its template).
+  async _uploadFile(file, asked) {
+    if (!asked && !this._okToReplace()) return;
+    this._flash('Uploading ' + file.name + '…');
+    try {
+      const data = nbArrayBufferToBase64(await file.arrayBuffer());
+      ws.send(JSON.stringify({ type: 'notebook-upload', name: file.name, data }));
+    } catch (e) {
+      this._flash('Could not read ' + file.name + ': ' + e.message, true);
+    }
+  }
+
+  // Leave preview mode: from now on cells may run, rich outputs show, and the
+  // notebook saves to a file of its own.
+  _trust(runAll) {
+    if (!this._preview) return;
+    this._preview = false;
+    if (!this._path) this._path = this._defaultPath || null;
+    if (this._bannerEl) { this._bannerEl.remove(); this._bannerEl = null; }
+    for (const [, e] of notebookCells) {
+      if (e.wrap && e.wrap.dataset.kind === 'code') nbRenderOutputs(e.outputEl, e.outputs || []);
+    }
+    this._markDirty();
+    this._renderSaveState();
+    if (runAll) this._runAll();
+  }
 
   // Render a cell's tag chips from its stored tags.
   _renderTags(cellId) {
@@ -863,21 +1185,34 @@ class NotebookPanel {
     if (e.termDiv) e.termDiv.style.display = hide ? 'none' : '';
   }
 
-  async _writeNotebook(path) {
+  // Send the notebook to the backend to save at PATH. SAVE-ID matches the
+  // reply to this request (see NbSaveTracker). OPTS.quick skips the async
+  // Perspective config capture, for a last save while the panel is replaced.
+  async _writeNotebook(path, saveId, opts) {
+    const quick = opts && opts.quick;
+    // Snapshot everything synchronously first, so later edits don't leak in.
     const cells = [];
+    const viewers = [];
     for (const w of this._cellsEl.querySelectorAll('[data-cell-id]')) {
-      const cell = { kind: w.dataset.kind, source: w.querySelector('textarea').value };
-      // Capture the live Perspective grid config (pivots/sort/filter/aggregates)
-      // so it survives save/reopen. A cell has a viewer only after it has run.
       const entry = notebookCells.get(w.dataset.cellId);
-      if (entry && entry.viewer && entry.viewer.save) {
-        try { cell.viewConfig = JSON.stringify(await entry.viewer.save()); } catch (e) {}
-      }
+      const cell = { kind: w.dataset.kind, source: w.querySelector('textarea').value };
       if (entry && entry.tags && entry.tags.length) cell.tags = entry.tags;
+      if (w.dataset.kind === 'code' && entry) {
+        cell.outputs = nbOutputsForSave(entry.outputs);
+        if (entry.execCount) cell.execCount = entry.execCount;
+        if (entry.savedViewConfig) cell.viewConfig = entry.savedViewConfig;
+        // Capture the live Perspective grid config (pivots/sort/filter/aggregates)
+        // so it survives save/reopen. A cell has a viewer only after it has run.
+        if (!quick && entry.viewer && entry.viewer.save) viewers.push([cell, entry.viewer]);
+      }
       cells.push(cell);
     }
-    ws.send(JSON.stringify({ type: 'save-notebook', path, title: this._title, cells }));
-    this._dirty = false; if (this._dirtyEl) this._dirtyEl.textContent = '';
+    for (const [cell, viewer] of viewers) {
+      try { cell.viewConfig = JSON.stringify(await viewer.save()); } catch (e) {}
+    }
+    const msg = { type: 'save-notebook', path, title: this._title, cells };
+    if (saveId != null) msg.saveId = saveId;
+    ws.send(JSON.stringify(msg));
   }
 
   // Run-and-advance: edit the next cell, creating a trailing code cell if none.
@@ -1007,16 +1342,19 @@ class NotebookPanel {
     this._element.innerHTML = '';
     const bar = document.createElement('div');
     bar.style.cssText =
-      'display:flex;gap:8px;padding:6px 8px;border-bottom:1px solid var(--border);' +
+      'display:flex;flex-wrap:wrap;gap:8px;padding:6px 8px;border-bottom:1px solid var(--border);' +
       'position:sticky;top:0;background:var(--bg-secondary);z-index:1;';
+    bar.appendChild(this._button('New', () => this._newNotebook(), 'Start a new, empty notebook'));
+    bar.appendChild(this._button('Open…', () => this._openDialog(), 'Open a notebook or data file (path, URL or upload)'));
+    bar.appendChild(this._button('Upload…', () => this._pickUpload(), 'Upload a .iclnb or a data file (or drop one on the notebook)'));
     bar.appendChild(this._button('+ Code', () => this._addCell('code'), 'Add a code cell'));
     bar.appendChild(this._button('+ Markdown', () => this._addCell('markdown'), 'Add a markdown cell'));
     bar.appendChild(this._button('Run all', () => this._runAll(), 'Run every cell'));
     bar.appendChild(this._button('Run ↑', () => { const c = this._selectedOrFirst(); if (c) this._runAbove(c); }, 'Run all cells above the selected cell'));
     bar.appendChild(this._button('Run ↓', () => { const c = this._selectedOrFirst(); if (c) this._runBelow(c); }, 'Run the selected cell and everything below'));
     bar.appendChild(this._button('⏹ Interrupt', () => ws.send(JSON.stringify({ type: 'notebook-interrupt' })), 'Interrupt the running cell'));
-    bar.appendChild(this._button('⟳ Restart', () => ws.send(JSON.stringify({ type: 'notebook-restart' })), 'Restart the backend image'));
-    bar.appendChild(this._button('⟳▶ Run all', () => ws.send(JSON.stringify({ type: 'notebook-restart', runAll: true })), 'Restart the image and run all cells'));
+    bar.appendChild(this._button('⟳ Restart', () => this._send({ type: 'notebook-restart' }), 'Restart the backend image'));
+    bar.appendChild(this._button('⟳▶ Run all', () => this._send({ type: 'notebook-restart', runAll: true }), 'Restart the image and run all cells'));
     bar.appendChild(this._button('⟳↓ below', () => { const c = this._selectedOrFirst(); if (c) this._restartRunBelow(c); }, 'Restart the image and run the selected cell and below'));
     bar.appendChild(this._button('Contents', () => this._toggleToc(), 'Toggle the table of contents'));
     bar.appendChild(this._button('Variables', () => ws.send(JSON.stringify({ type: 'notebook-vars' })), 'Inspect notebook-defined variables & functions'));
@@ -1026,18 +1364,48 @@ class NotebookPanel {
     bar.appendChild(this._button('→.lisp', () => this._exportLisp(), 'Export to a loadable .lisp file'));
     bar.appendChild(this._button('→html', () => this._exportHtml(), 'Export to a self-contained HTML file'));
     bar.appendChild(this._button('→slides', () => this._exportSlides(), 'Export a reveal.js slide deck (use slide/subslide/fragment/notes/skip tags)'));
+    this._msgEl = document.createElement('span');
+    this._msgEl.style.cssText = 'margin-left:auto;font:12px sans-serif;align-self:center;';
+    bar.appendChild(this._msgEl);
+    this._pathEl = document.createElement('span');
+    this._pathEl.className = 'nb-path';
+    this._pathEl.style.cssText = 'font:11px monospace;color:var(--fg-secondary);align-self:center;' +
+      'max-width:32ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;';
+    this._pathEl.textContent = this._path || (this._preview ? this._source : '');
+    this._pathEl.title = this._path || this._source || '';
+    bar.appendChild(this._pathEl);
     this._dirtyEl = document.createElement('span');
-    this._dirtyEl.title = 'Unsaved changes';
-    this._dirtyEl.style.cssText = 'color:var(--accent,#4098ff);margin-left:auto;padding:0 8px;font-size:14px;';
-    this._dirtyEl.textContent = this._dirty ? '●' : '';
+    this._dirtyEl.className = 'nb-save-state';
+    this._dirtyEl.style.cssText = 'padding:0 8px;font:12px sans-serif;align-self:center;';
     bar.appendChild(this._dirtyEl);
+    this._renderSaveState();
     this._element.appendChild(bar);
+
+    if (this._preview) {
+      const b = document.createElement('div');
+      b.className = 'nb-preview-banner';
+      b.style.cssText = 'display:flex;gap:8px;align-items:center;padding:8px 10px;' +
+        'background:var(--bg-tertiary);border-bottom:1px solid var(--border);font:13px system-ui,sans-serif;';
+      const t = document.createElement('span');
+      t.style.flex = '1';
+      t.textContent = 'Read-only preview of ' + (this._source || 'a notebook from the web') +
+        '. Nothing runs, and HTML, SVG and chart outputs stay hidden, until you trust it.';
+      b.appendChild(t);
+      b.appendChild(this._button('Trust', () => this._trust(false), 'Allow this notebook to run and show all outputs'));
+      b.appendChild(this._button('Trust & Run all', () => this._trust(true), 'Trust this notebook and run every cell'));
+      this._bannerEl = b;
+      this._element.appendChild(b);
+    }
 
     this._cellsEl = document.createElement('div');
     this._cellsEl.style.cssText = 'flex:1;padding:8px;';
     this._element.appendChild(this._cellsEl);
 
-    for (const c of cells) this._appendCell(c.kind || 'code', c.source || '', c.outputs || [], undefined, c.viewConfig, c.tags);
+    for (const c of cells) {
+      const w = this._appendCell(c.kind || 'code', c.source || '', c.outputs || [], undefined, c.viewConfig, c.tags);
+      const e = notebookCells.get(w.dataset.cellId);
+      if (e && c.execCount) { e.execCount = c.execCount; if (e.execEl) e.execEl.textContent = '[' + c.execCount + ']'; }
+    }
   }
 
   _appendCell(kind, source, outputs, afterEl, viewConfig, tags) {
@@ -1110,6 +1478,7 @@ class NotebookPanel {
     wrap.appendChild(ta);
     wrap.appendChild(out);
     notebookCells.set(cellId, { outputEl: out, execEl: exec, timeEl, tagsEl,
+                                outputs: kind === 'code' ? (outputs || []) : [], execCount: null,
                                 tags: Array.isArray(tags) ? tags.slice() : [], textarea: ta, wrap,
                                 viewer: null, savedViewConfig: viewConfig || null });
     this._renderTags(cellId);
@@ -1175,6 +1544,8 @@ class NotebookPanel {
     if (!e) return;
     e.outputEl.innerHTML = ''; e.outputEl.style.display = 'none';
     if (e.execEl) { e.execEl.textContent = ''; e.execEl.style.color = ''; }
+    e.outputs = []; e.execCount = null;
+    this._markDirty();
   }
 
   _clearAllOutputs() {
@@ -1308,6 +1679,7 @@ class NotebookPanel {
     const cellId = wrap.dataset.cellId;
     const kind = wrap.dataset.kind;
     if (kind === 'markdown') { this._renderMarkdown(wrap); return; }
+    if (this._preview) { this._flash('This is a preview: choose Trust to run cells.'); return; }
     const entry = notebookCells.get(cellId);
     if (entry && entry.term) {
       // Being edited in the ICL editor: submit it (same path as Shift-Enter).
@@ -1316,7 +1688,7 @@ class NotebookPanel {
     }
     // Mark the cell running/queued until its result arrives.
     if (entry && entry.execEl) { entry.execEl.textContent = '[*]'; entry.execEl.style.color = 'var(--accent, #4098ff)'; }
-    ws.send(JSON.stringify({ type: 'run-cell', cellId, kind, source: wrap.querySelector('textarea').value }));
+    this._send({ type: 'run-cell', cellId, kind, source: wrap.querySelector('textarea').value });
   }
 
   _runAll() {
@@ -1337,7 +1709,7 @@ class NotebookPanel {
   // Restart the backend, then run the selected cell and everything below.
   _restartRunBelow(wrap) {
     this._pendingRunBelowId = wrap && wrap.dataset ? wrap.dataset.cellId : null;
-    ws.send(JSON.stringify({ type: 'notebook-restart', runBelow: true }));
+    this._send({ type: 'notebook-restart', runBelow: true });
   }
   // Selected cell, or the first cell as a sensible default.
   _selectedOrFirst() { return this._selected || this._cells()[0] || null; }
@@ -1422,14 +1794,17 @@ class NotebookPanel {
   }
 
   _save() {
-    const path = window.prompt('Save notebook to path:', this._path || 'notebook.iclnb');
+    const path = window.prompt('Save notebook to path:', this._path || this._defaultPath || 'notebook.iclnb');
     if (!path) return;
+    if (this._preview) this._trust(false);   // saving a preview makes it a local notebook
     this._path = path;
     // Title the notebook after the file's base name.
     this._title = path.replace(/^.*\//, '').replace(/\.iclnb$/i, '') || 'Untitled';
     const panel = dockviewApi && dockviewApi.getPanel('notebook');
     if (panel && panel.api && panel.api.setTitle) panel.api.setTitle('Notebook: ' + this._title);
-    this._writeNotebook(path);
+    if (this._pathEl) { this._pathEl.textContent = path; this._pathEl.title = path; }
+    this._saves.markDirty();
+    this._saves.saveNow();
   }
 
   // Export to a loadable jupytext-style .lisp (server writes the file).
@@ -1524,3 +1899,12 @@ class NotebookPanel {
     nbDownload(t + '.slides.html', html, 'text/html');
   }
 }
+
+// Warn before the tab closes while a notebook has unsaved changes or a save
+// is still on its way.
+window.addEventListener('beforeunload', (e) => {
+  if (nbPanel && nbPanel._saves && nbPanel._saves.busy()) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});

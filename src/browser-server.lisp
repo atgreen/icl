@@ -277,6 +277,13 @@
   (setf *browser-token* (generate-session-token))
   (setf *browser-path* (format nil "/icl/~A" *browser-token*))
   (setf *repl-resource* (make-instance 'repl-resource))
+  ;; Saved notebooks carry their outputs and uploads carry whole files, so
+  ;; allow messages well past hunchensocket's 1 MiB default. Set globally: the
+  ;; limit is read on each client's own thread.
+  ;; Browsers send a whole message as one frame, so the per-frame limit (64 KiB
+  ;; by default, which already broke saving any larger notebook) must match.
+  (setf hunchensocket::*websocket-maximum-message-size* (* 64 1024 1024)
+        hunchensocket::*websocket-maximum-fragment-size* (* 64 1024 1024))
 
   ;; Register WebSocket dispatch function
   (pushnew 'find-browser-websocket-resource hunchensocket:*websocket-dispatch-table*)

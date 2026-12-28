@@ -41,15 +41,45 @@ icl --notebook data.csv           # scaffold a notebook that loads the data file
 ```
 ,notebook                 ; new notebook (browser starts if needed)
 ,notebook analysis.iclnb  ; open a saved notebook (Tab completes filenames)
+,notebook data.csv        ; new notebook that loads a data file
+,notebook https://example.com/demo.iclnb  ; read-only preview from the web
 ```
+
+In the browser, the notebook toolbar has **New**, **Open…** (a path, a URL, or a
+list of your notebooks and data files) and **Upload…**; you can also drop a
+`.iclnb` or a data file onto the notebook. Uploads are copied into the notebook
+folder (never overwriting a file) and opened.
+
+**Saving.** Notebooks save themselves about 2 seconds after each change, together
+with their cell outputs, so a notebook reopens exactly as you left it, with no
+need to re-run it. A new notebook starts with a name such as
+`untitled-20261228-153012.iclnb` in the notebook folder
+(`$XDG_DATA_HOME/icl/notebooks/`, usually `~/.local/share/icl/notebooks/`). The
+toolbar shows the file and its state (*Saved*, *Saving…*, *● Unsaved*). A save
+counts only once ICL confirms it; a failed save says so and retries. The browser
+warns you before you close a tab with unsaved changes. A single output larger than
+1 MB is left out of the file, with a note to re-run the cell. Set these in
+`~/.iclrc`:
+
+```lisp
+(setf icl:*notebook-directory* #p"~/notebooks/")        ; where new notebooks and uploads go
+(setf icl:*notebook-max-saved-output-bytes* (* 4 1024 1024)) ; or NIL for no limit
+```
+
+**Notebooks from the web.** Opening a URL shows a read-only preview: no cell runs,
+and HTML, SVG and chart outputs stay hidden, until you click **Trust** (or
+**Trust & Run all**). Trusting or saving it makes it a normal local notebook.
 
 **Data-file templates.** Pointing `--notebook` (or `-b`) at a *data* file scaffolds
 a fresh notebook wired to load it, chosen by the file's extension, and saves it as a
-sibling `.iclnb` (your data file is never touched). `csv` and `tsv` ship built-in
-(they read the file into `*df*` through the `,sql` read adaptor, so it becomes a
-[Lisp-Stat](https://lisp-stat.dev/) `data-frame`, a vellum table, or plists
-depending on which library the first cell loads). Register your own for any
-extension in `~/.iclrc`:
+sibling `.iclnb` (your data file is never touched). `csv` and `tsv` ship built-in:
+they read the file into `*df*` through the `,sql` read adaptor, so it becomes a
+[Lisp-Stat](https://lisp-stat.dev/) `data-frame` when Lisp-Stat can be loaded, and
+plain plists otherwise, and they end with a starter chart cell,
+`(icl-sql:quick-chart *df*)`, which plots the first numeric columns. Neither
+Lisp-Stat nor DuckDB is required: without DuckDB, ICL reads the file with its
+own CSV reader (headers, quoted fields, numbers). Register your own template for
+any extension in `~/.iclrc`:
 
 ```lisp
 (icl:register-notebook-template "json"
@@ -84,7 +114,7 @@ Highlights:
 - **Cell tags & collapse** - tag cells (`parameters`, `hide-input`, `slide`, …); collapse a cell's input to show only its output.
 - **Navigate & inspect** - table of contents from markdown headings, find & replace across cells (`Ctrl-F`), a variable inspector of everything the notebook has defined, and `(out N)` to reuse an earlier cell's value.
 - **Manage the kernel** - interrupt a running cell, restart the backend image, or Restart & Run All.
-- **Save & export** - notebooks are plain-text `.iclnb` s-expressions; download any output (grid → CSV, chart → SVG), and export to a self-contained HTML file, a **reveal.js slide deck** (driven by slide tags), or a loadable jupytext-style `.lisp`. Grids/charts are snapshotted so they render in the exported files.
+- **Save & export** - notebooks autosave, outputs included, as plain-text `.iclnb` s-expressions; download any output (grid → CSV, chart → SVG), and export to a self-contained HTML file, a **reveal.js slide deck** (driven by slide tags), or a loadable jupytext-style `.lisp`. Grids/charts are snapshotted so they render in the exported files.
 
 ### Interactive data views (Perspective)
 
@@ -466,7 +496,7 @@ The Symbol Info panel also includes a **[Source]** link next to [Inspect] for fu
 | Command | Description |
 |---------|-------------|
 | `,browser` | Start browser-based IDE interface |
-| `,notebook [file]` | Open a browser notebook (optionally an existing `.iclnb` file) |
+| `,notebook [file\|url]` | Open a browser notebook: new, an `.iclnb` file, a data file (via its template), or a read-only preview of a URL |
 | `,viz <expr>` | Visualize data in browser (class hierarchies, hash-tables, images, JSON, and more) |
 
 The `,viz` command automatically detects the type and displays an appropriate visualization:

@@ -20,7 +20,8 @@
            #:auto-adaptor #:df-adaptor #:vellum-adaptor #:plist-adaptor
            #:build-result #:result->rows #:read-source
            #:*adaptors* #:register-adaptor #:find-adaptor #:list-adaptors
-           #:run #:define-simple-adaptor))
+           #:run #:define-simple-adaptor
+           #:parse-csv #:read-csv-file #:quick-chart #:*duckdb-program*))
 
 (cl:in-package #:icl-sql)
 
@@ -104,10 +105,22 @@ FORMAT defaults to :csv."))
                     append (list k (%coerce-val v))))
             (rest lines))))
 
+(defvar *duckdb-program* "duckdb"
+  "The DuckDB CLI program. When it cannot be run, data files are read with the
+built-in CSV reader instead.")
+
+(defun %duckdb-available-p ()
+  "T when *DUCKDB-PROGRAM* can be run."
+  (handler-case
+      (progn (uiop:run-program (list *duckdb-program* "--version")
+                               :output nil :error-output nil)
+             t)
+    (error () nil)))
+
 (defun %duckdb (script)
   "Run SCRIPT through the DuckDB CLI, returning its CSV output (signals on error)."
   (multiple-value-bind (out err code)
-      (uiop:run-program (list "duckdb" "-csv" "-c" script)
+      (uiop:run-program (list *duckdb-program* "-csv" "-c" script)
                         :output :string :error-output :string :ignore-error-status t)
     (unless (eql code 0)
       (error "duckdb: ~A" (string-trim '(#\Newline #\Space) (or err ""))))
@@ -129,6 +142,135 @@ exporting it to a temp CSV). Returns a string (possibly empty)."
                        (ignore-errors (funcall w (symbol-value sym) p) t))
               (format s "CREATE OR REPLACE VIEW ~A AS SELECT * FROM read_csv_auto('~A');~%"
                       nm p))))))))
+
+;;; ─── Built-in CSV reader (no DuckDB, no Lisp-Stat) ──────────────────────────
+;;;
+;;; Enough of RFC 4180 for real-world files: a header row, quoted fields that
+;;; hold separators, doubled quotes and newlines, CRLF line ends, a UTF-8 BOM and
+;;; empty fields. A column becomes numeric only when every non-empty value in it
+;;; is a number. Numbers are recognised by their characters before the Lisp
+;;; reader sees them, so a field can never evaluate (#.) or intern a symbol.
+
+(defun %split-csv-records (text separator)
+  "Split TEXT into a list of records, each a list of field strings."
+  (let ((records '()) (fields '()) (buf (make-string-output-stream))
+        (inq nil) (field-started nil) (at-start t) (i 0) (n (length text)))
+    (flet ((end-field ()
+             (push (get-output-stream-string buf) fields)
+             (setf at-start t))
+           (end-record ()
+             ;; A blank line (one empty field, never quoted) is not a record.
+             (unless (and (null (rest fields)) (equal (first fields) "")
+                          (not field-started))
+               (push (nreverse fields) records))
+             (setf fields '() field-started nil)))
+      (loop while (< i n)
+            for c = (char text i) do
+              (cond
+                (inq (if (char= c #\")
+                         (if (and (< (1+ i) n) (char= (char text (1+ i)) #\"))
+                             (progn (write-char #\" buf) (incf i))
+                             (setf inq nil))
+                         (write-char c buf)))
+                ;; A quote opens a quoted field only at the field's start; inside
+                ;; an unquoted field it is an ordinary character.
+                ((and (char= c #\") at-start)
+                 (setf inq t field-started t at-start nil))
+                ((char= c separator) (end-field))
+                ((char= c #\Return)
+                 (when (and (< (1+ i) n) (char= (char text (1+ i)) #\Newline)) (incf i))
+                 (end-field) (end-record))
+                ((char= c #\Newline) (end-field) (end-record))
+                (t (write-char c buf) (setf at-start nil)))
+              (incf i))
+      ;; Last record when the text does not end with a newline.
+      (let ((tail (get-output-stream-string buf)))
+        (when (or fields (plusp (length tail)) field-started)
+          (push tail fields)
+          (push (nreverse fields) records))))
+    (nreverse records)))
+
+(defun %number-syntax-p (s)
+  "Classify S: :INTEGER, :FLOAT, or NIL when it is not plain decimal number text."
+  (let ((i 0) (n (length s)) (int-digits 0) (frac-digits 0) (dot nil) (expo nil))
+    (when (and (< i n) (find (char s i) "+-")) (incf i))
+    (loop while (and (< i n) (digit-char-p (char s i))) do (incf i) (incf int-digits))
+    (when (and (< i n) (char= (char s i) #\.))
+      (setf dot t) (incf i)
+      (loop while (and (< i n) (digit-char-p (char s i))) do (incf i) (incf frac-digits)))
+    (when (zerop (+ int-digits frac-digits)) (return-from %number-syntax-p nil))
+    (when (and (< i n) (char-equal (char s i) #\e))
+      (setf expo t) (incf i)
+      (when (and (< i n) (find (char s i) "+-")) (incf i))
+      (let ((start i))
+        (loop while (and (< i n) (digit-char-p (char s i))) do (incf i))
+        (when (= i start) (return-from %number-syntax-p nil))))
+    (and (= i n) (if (or dot expo) :float :integer))))
+
+(defun %parse-number-text (s)
+  "The number S denotes. S must already satisfy %NUMBER-SYNTAX-P."
+  (ecase (%number-syntax-p s)
+    (:integer (parse-integer s))
+    (:float (let ((*read-eval* nil)
+                  (*read-default-float-format* 'double-float)
+                  (*read-base* 10))
+              ;; Normalise to digits on both sides of the point so the reader
+              ;; reads a float ("1." alone would read as an integer).
+              (let* ((e (position-if (lambda (c) (char-equal c #\e)) s))
+                     (mant (subseq s 0 (or e (length s))))
+                     (exp (if e (subseq s e) ""))
+                     (dot (position #\. mant)))
+                (when (null dot) (setf mant (concatenate 'string mant ".0")))
+                (when (and dot (= dot (1- (length mant)))) (setf mant (concatenate 'string mant "0")))
+                (let ((sign-end (if (and (plusp (length mant)) (find (char mant 0) "+-")) 1 0)))
+                  (when (char= (char mant sign-end) #\.)
+                    (setf mant (concatenate 'string (subseq mant 0 sign-end) "0" (subseq mant sign-end)))))
+                (let ((v (read-from-string (substitute #\d #\e (string-downcase (concatenate 'string mant exp))))))
+                  (coerce v 'double-float)))))))
+
+(defun %column-key (name index seen)
+  "A keyword for header NAME (column INDEX), unique among the keys in SEEN."
+  (let* ((base (string-upcase (string-trim '(#\Space #\Tab) name)))
+         (base (if (zerop (length base)) (format nil "COLUMN-~D" (1+ index)) base))
+         (key base))
+    (loop for k from 2 while (gethash key seen)
+          do (setf key (format nil "~A-~D" base k)))
+    (setf (gethash key seen) t)
+    (intern key :keyword)))
+
+(defun parse-csv (text &key (separator #\,))
+  "Parse CSV TEXT (the first record is the header) into a list of plists, one
+per row, keyed by keywords made from the header names."
+  (let* ((text (if (and (plusp (length text)) (char= (char text 0) (code-char #xFEFF)))
+                   (subseq text 1) text))
+         (records (%split-csv-records text separator)))
+    (when records
+      (let* ((seen (make-hash-table :test 'equal))
+             (keys (loop for h in (first records) for i from 0
+                         collect (%column-key h i seen)))
+             (ncols (length keys))
+             (rows (mapcar (lambda (r)
+                             (let ((v (make-array ncols :initial-element nil)))
+                               (loop for f in r for i from 0 below ncols
+                                     do (setf (aref v i) (if (zerop (length f)) nil f)))
+                               v))
+                           (rest records))))
+        ;; Type each column: numeric only if every non-empty value is a number.
+        (dotimes (j ncols)
+          (when (and (some (lambda (v) (aref v j)) rows)
+                     (every (lambda (v) (let ((f (aref v j))) (or (null f) (%number-syntax-p f))))
+                            rows))
+            (dolist (v rows)
+              (when (aref v j) (setf (aref v j) (%parse-number-text (aref v j)))))))
+        (mapcar (lambda (v) (loop for k in keys for j from 0 append (list k (aref v j))))
+                rows)))))
+
+(defun read-csv-file (path &key separator)
+  "Read the CSV (or, by extension, TSV) file at PATH into a list of plists with
+the built-in reader. SEPARATOR overrides the one chosen from the extension."
+  (let ((sep (or separator
+                 (if (string-equal (or (pathname-type (pathname path)) "") "tsv") #\Tab #\,))))
+    (parse-csv (uiop:read-file-string path :external-format :utf-8) :separator sep)))
 
 ;;; ─── Library bridges (all optional, probed at run time) ──────────────────────
 
@@ -172,9 +314,12 @@ exporting it to a temp CSV). Returns a string (possibly empty)."
                                      (funcall at tbl i j))))))
 
 (defun %read-csv-plists (path)
-  "Read a CSV file at PATH into a list of plists via DuckDB (no library needed)."
-  (%csv->rows (%duckdb (format nil "SELECT * FROM read_csv_auto('~A');"
-                               (namestring path)))))
+  "Read a CSV file at PATH into a list of plists: through DuckDB when it is
+installed (better type detection), else with the built-in reader."
+  (if (%duckdb-available-p)
+      (%csv->rows (%duckdb (format nil "SELECT * FROM read_csv_auto('~A');"
+                                   (namestring path))))
+      (read-csv-file path)))
 
 ;;; ─── Built-in adaptors ───────────────────────────────────────────────────────
 
@@ -264,3 +409,77 @@ data-frame views for NAMES) and return the result via the named adaptor."
          (adaptor (or (find-adaptor (or adaptor-name "auto"))
                       (find-adaptor "auto"))))
     (build-result adaptor rows)))
+
+;;; ─── quick-chart: a first look at a table ────────────────────────────────────
+
+(defun %json-string (s out)
+  (write-char #\" out)
+  (loop for c across s
+        do (case c
+             (#\" (write-string "\\\"" out))
+             (#\\ (write-string "\\\\" out))
+             (#\Newline (write-string "\\n" out))
+             (#\Return (write-string "\\r" out))
+             (#\Tab (write-string "\\t" out))
+             (t (if (< (char-code c) 32)
+                    (format out "\\u~4,'0X" (char-code c))
+                    (write-char c out)))))
+  (write-char #\" out))
+
+(defun %json-value (v out)
+  (cond ((null v) (write-string "null" out))
+        ((integerp v) (format out "~D" v))
+        ((realp v)
+         (let ((d (ignore-errors (coerce v 'double-float))))
+           (if (and d (= d d) (< (abs d) most-positive-double-float))
+               (let ((*read-default-float-format* 'double-float))
+                 (write-string (substitute #\e #\d (prin1-to-string d)) out))
+               (write-string "null" out))))
+        ((stringp v) (%json-string v out))
+        ((eq v t) (write-string "true" out))
+        (t (%json-string (princ-to-string v) out))))
+
+(defun %field-name (key) (string-downcase (string key)))
+
+(defun quick-chart (table &key (max-rows 5000))
+  "A Vega-Lite chart (a JSON string) of TABLE — a list of plists or anything the
+auto adaptor turns into rows. Two numeric columns give a scatter plot; a text
+column and a numeric column give a bar chart; one numeric column gives a bar per
+row. With no numeric column, returns a short explanation instead."
+  (let* ((rows (if (listp table) table
+                   (result->rows (or (find-adaptor "auto") (make-instance 'auto-adaptor)) table)))
+         (rows (subseq rows 0 (min max-rows (length rows))))
+         (keys (%keys rows))
+         (numeric (remove-if-not
+                   (lambda (k) (and (some (lambda (r) (getf r k)) rows)
+                                    (every (lambda (r) (let ((v (getf r k))) (or (null v) (realp v)))) rows)))
+                   keys))
+         (text (find-if (lambda (k) (and (not (member k numeric))
+                                         (some (lambda (r) (stringp (getf r k))) rows)))
+                        keys)))
+    (if (null numeric)
+        "quick-chart: no numeric column to plot."
+        (multiple-value-bind (mark x xtype y)
+            (cond ((second numeric) (values "point" (first numeric) "quantitative" (second numeric)))
+                  (text (values "bar" text "nominal" (first numeric)))
+                  (t (values "bar" :row "ordinal" (first numeric))))
+          (with-output-to-string (out)
+            (format out "{\"$schema\":\"https://vega.github.io/schema/vega-lite/v5.json\",")
+            (format out "\"width\":\"container\",\"height\":\"container\",\"mark\":")
+            (%json-string mark out)
+            (format out ",\"encoding\":{\"x\":{\"field\":")
+            (%json-string (%field-name x) out)
+            (format out ",\"type\":\"~A\"},\"y\":{\"field\":" xtype)
+            (%json-string (%field-name y) out)
+            (format out ",\"type\":\"quantitative\"}},\"data\":{\"values\":[")
+            (loop for r in rows for i from 1 for first = t then nil
+                  do (unless first (write-char #\, out))
+                     (write-char #\{ out)
+                     (when (eq x :row) (format out "\"row\":~D," i))
+                     (loop for (k v) on r by #'cddr for kf = t then nil
+                           do (unless kf (write-char #\, out))
+                              (%json-string (%field-name k) out)
+                              (write-char #\: out)
+                              (%json-value v out))
+                     (write-char #\} out))
+            (write-string "]}}" out))))))

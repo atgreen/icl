@@ -35,7 +35,9 @@
   (path nil)                                ; Pathname on disk, or NIL if unsaved
   (backend-info nil)                        ; Description of the backend image
   (next-id 1 :type fixnum)                  ; Next cell id to hand out
-  (cells (make-array 0 :adjustable t :fill-pointer 0)))
+  (cells (make-array 0 :adjustable t :fill-pointer 0))
+  (preview nil)                             ; T: opened from a URL, read-only until trusted
+  (source nil))                             ; Where a preview came from (a URL string)
 
 ;;; An output blob is a plist (:kind K :payload P). KIND mirrors the browser's
 ;;; existing render taxonomy so blobs map straight onto the client renderers:
@@ -223,19 +225,27 @@
 (flet ((csv-cells (path)
          (let ((ns (%template-data-namestring path)))
            (list
-            ;; 1. Choose a table library (fetched on first use). Lisp-Stat gives
-            ;;    a data-frame; swap in vellum, or delete this cell for plists.
+            ;; 1. Try a table library. Lisp-Stat gives a data-frame; when it is
+            ;;    not available the file is read as plain plists, with no
+            ;;    outside tools (the built-in reader needs neither DuckDB nor
+            ;;    Lisp-Stat).
             (list :kind :code
-                  :source (format nil ";; Load a table library (data-frame by default).~%~
-                                       ;; Swap for (asdf:load-system \"vellum\"), or delete for plists.~%~
-                                       (asdf:load-system \"lisp-stat\")"))
+                  :source (format nil ";; Use Lisp-Stat for a data-frame when it is available; otherwise~%~
+                                       ;; the file is read as a list of plists by ICL's built-in reader.~%~
+                                       ;; Swap in (asdf:load-system \"vellum\") for a vellum table.~%~
+                                       (handler-case (progn (asdf:load-system \"lisp-stat\") :lisp-stat)~%~
+                                       ~2t(error () :plists))"))
             ;; 2. Read the file into *df* via the adaptor and return it to render.
             (list :kind :code
                   :source (format nil "(progn~%~
                                        ~2t(defparameter *df*~%~
                                        ~4t(icl-sql:read-source (icl-sql:find-adaptor \"auto\") #P~S))~%~
                                        ~2t*df*)"
-                                  ns))))))
+                                  ns))
+            ;; 3. A first chart: scatter of two numeric columns, or a bar chart.
+            (list :kind :code
+                  :source (format nil ";; A first look: plots the first numeric columns of *df*.~%~
+                                       (icl-sql:quick-chart *df*)"))))))
   (register-notebook-template "csv" #'csv-cells)
   (register-notebook-template "tsv" #'csv-cells))
 
@@ -252,13 +262,34 @@
 ;;;             :outputs ((:kind :value :payload "3")))
 ;;;            ...))
 
+(defvar *notebook-max-saved-output-bytes* (* 1024 1024)
+  "Largest single cell output, in characters of its printed form, that is saved
+   in an .iclnb file. A bigger output is saved as an :omitted marker that says
+   to re-run the cell. NIL saves every output whole.")
+
+(defun notebook-cap-output (output)
+  "OUTPUT, or an :omitted marker when it is over *NOTEBOOK-MAX-SAVED-OUTPUT-BYTES*."
+  (let ((limit *notebook-max-saved-output-bytes*))
+    (if (null limit)
+        output
+        (let ((size (length (let ((*print-pretty* nil) (*print-circle* nil))
+                              (prin1-to-string (cell-output-payload output))))))
+          (if (<= size limit)
+              output
+              (make-cell-output
+               :omitted
+               (format nil "Output omitted from the saved file (~:D KB, over the ~:D KB ~
+                            limit). Re-run the cell to see it."
+                       (ceiling size 1024) (ceiling limit 1024))))))))
+
 (defun cell->sexp (cell)
-  "Serialize CELL to a readable plist."
+  "Serialize CELL to a readable plist. Outputs over the size cap are replaced
+   by an :omitted marker."
   (list* :id (notebook-cell-id cell)
          :kind (notebook-cell-kind cell)
          :source (notebook-cell-source cell)
          :exec-count (notebook-cell-exec-count cell)
-         :outputs (notebook-cell-outputs cell)
+         :outputs (mapcar #'notebook-cap-output (notebook-cell-outputs cell))
          ;; Only emit optional fields when set, to keep clean notebooks tidy.
          (append
           (when (notebook-cell-view-config cell)
@@ -305,6 +336,7 @@
   (unless path
     (error "Notebook has no path; supply one to SAVE-NOTEBOOK."))
   (let ((path (pathname path)))
+    (ensure-directories-exist path)
     (with-open-file (out path :direction :output
                               :if-exists :supersede
                               :if-does-not-exist :create)
@@ -317,14 +349,211 @@
     (setf (notebook-path nb) path)
     nb))
 
+;;; Notebook files may come from anywhere (a download, a URL). Read them with
+;;; *READ-EVAL* off and in a scratch package, so a file can neither run code
+;;; (#.) nor intern symbols into ICL's own packages.
+
+(defpackage #:icl-notebook-reader
+  (:use #:cl)
+  (:documentation "Scratch package that notebook files are read in, so reading
+one never interns symbols into ICL's own packages."))
+
+(defun %read-notebook-form (stream)
+  "Read one notebook form from STREAM without evaluation or interning into ICL."
+  (let ((*read-eval* nil)
+        (*read-base* 10)
+        (*read-default-float-format* 'double-float)
+        (*package* (find-package '#:icl-notebook-reader)))
+    (read stream)))
+
+(defun notebook-from-string (text)
+  "Parse notebook TEXT (an .iclnb s-expression) into a notebook with no path."
+  (with-input-from-string (in text)
+    (sexp->notebook (%read-notebook-form in))))
+
 (defun load-notebook (path)
   "Read a notebook from the .iclnb file at PATH. Returns the notebook."
-  (with-open-file (in path :direction :input)
-    (let* ((*read-eval* nil)
-           (nb (sexp->notebook (read in)))
+  (with-open-file (in path :direction :input :external-format :utf-8)
+    (let* ((nb (sexp->notebook (%read-notebook-form in)))
            (p (pathname path)))
       (setf (notebook-path nb) p)
       ;; Title the notebook after its file unless it carries a real title.
       (when (or (null (notebook-title nb)) (string= (notebook-title nb) "Untitled"))
         (setf (notebook-title nb) (pathname-name p)))
       nb)))
+
+;;; ─────────────────────────────────────────────────────────────────────────────
+;;; Where notebooks live, and opening any file as a notebook
+;;; ─────────────────────────────────────────────────────────────────────────────
+
+(defvar *notebook-directory* nil
+  "Directory for new, unnamed notebooks and uploaded files. NIL means
+   $XDG_DATA_HOME/icl/notebooks/ (usually ~/.local/share/icl/notebooks/).")
+
+(defun notebook-directory ()
+  "The directory new notebooks and uploads go to, as a directory pathname."
+  (uiop:ensure-directory-pathname
+   (or *notebook-directory* (uiop:xdg-data-home "icl/notebooks/"))))
+
+(defun %unique-path (path)
+  "PATH, or PATH with -2, -3, ... added to its name, whichever does not exist."
+  (loop for n from 1
+        for p = (if (= n 1) path
+                    (make-pathname :name (format nil "~A-~D" (pathname-name path) n)
+                                   :defaults path))
+        unless (probe-file p) return p))
+
+(defun notebook-default-path (&optional (dir (notebook-directory)))
+  "A fresh path for a new, unnamed notebook in DIR, named after the time."
+  (multiple-value-bind (s mi h d mo y) (decode-universal-time (get-universal-time))
+    (%unique-path
+     (merge-pathnames (format nil "untitled-~D~2,'0D~2,'0D-~2,'0D~2,'0D~2,'0D.iclnb"
+                              y mo d h mi s)
+                      (uiop:ensure-directory-pathname dir)))))
+
+(define-condition notebook-open-error (simple-error) ()
+  (:documentation "A file cannot be opened as a notebook."))
+
+(defun %empty-notebook (path)
+  "A new notebook for PATH with one empty code cell."
+  (let ((nb (make-notebook :path path)))
+    (notebook-add-cell nb :kind :code :source "")
+    nb))
+
+(defun notebook-for-path (path)
+  "Open PATH as a notebook, whatever it is:
+   - NIL: a new, empty notebook with a default path in the notebook directory;
+   - a path that does not exist yet: a new, empty notebook that saves there;
+   - an .iclnb file: that notebook;
+   - a data file with a registered template: a new notebook that loads it.
+   Any other file signals NOTEBOOK-OPEN-ERROR."
+  (let* ((p (and path (pathname path)))
+         (ext (and p (pathname-type p))))
+    (cond ((null p) (%empty-notebook (notebook-default-path)))
+          ((not (probe-file p)) (%empty-notebook p))
+          ((and ext (string-equal ext "iclnb")) (load-notebook p))
+          ((notebook-template-for p) (make-notebook-from-template p))
+          (t (error 'notebook-open-error
+                    :format-control "No notebook template for .~A files. Register one in ~
+                                     ~~/.iclrc, e.g. (icl:register-notebook-template ~S ~
+                                     (lambda (path) ...))"
+                    :format-arguments (list ext (or ext "")))))))
+
+(defun %notebook-openable-file-p (path)
+  "T when PATH is an .iclnb or a data file with a registered template."
+  (let ((ext (pathname-type path)))
+    (and ext (pathname-name path)
+         (or (string-equal ext "iclnb") (notebook-template-for path)))))
+
+(defun notebook-list-files (&optional (dirs (list (notebook-directory) (uiop:getcwd))))
+  "Notebooks and data files ICL can open in DIRS, newest first, as plists
+   (:name NAME :path NAMESTRING :kind \"notebook\"|\"data\" :dir DIR)."
+  (let ((seen (make-hash-table :test 'equal)) (out '()))
+    (dolist (d (remove-duplicates (mapcar #'uiop:ensure-directory-pathname dirs)
+                                  :test #'equal :from-end t))
+      (dolist (f (ignore-errors (uiop:directory-files d)))
+        (let ((ns (namestring f)))
+          (when (and (%notebook-openable-file-p f) (not (gethash ns seen)))
+            (setf (gethash ns seen) t)
+            (push (list :name (file-namestring f) :path ns
+                        :kind (if (string-equal (pathname-type f) "iclnb") "notebook" "data")
+                        :dir (namestring d)
+                        :mtime (or (ignore-errors (file-write-date f)) 0))
+                  out)))))
+    (sort out #'> :key (lambda (e) (getf e :mtime)))))
+
+;;; ─── Uploads ─────────────────────────────────────────────────────────────────
+
+(defun notebook-safe-upload-name (name)
+  "NAME when it is a plain file name safe to create in the notebook directory,
+   else signal. No directory parts, no drive letters, no leading dot."
+  (unless (and (stringp name)
+               (< 0 (length name) 200)
+               (not (find-if (lambda (c) (or (find c "/\\:") (< (char-code c) 32)))
+                             name))
+               (char/= (char name 0) #\.))
+    (error "Not a safe file name for an upload: ~S" name))
+  name)
+
+(defun notebook-store-upload (name octets &key (dir (notebook-directory)))
+  "Write OCTETS to a new file called NAME in DIR, never overwriting: when NAME
+   is taken, -2, -3, ... is added. Returns the new file's pathname."
+  (notebook-safe-upload-name name)
+  (let* ((dir (uiop:ensure-directory-pathname dir))
+         (dot (position #\. name :from-end t))
+         (target (%unique-path
+                  (make-pathname :name (if dot (subseq name 0 dot) name)
+                                 :type (and dot (subseq name (1+ dot)))
+                                 :defaults dir))))
+    (ensure-directories-exist target)
+    (with-open-file (o target :direction :output :element-type '(unsigned-byte 8)
+                              :if-exists :error :if-does-not-exist :create)
+      (write-sequence octets o))
+    target))
+
+;;; ─── Opening from a URL (read-only preview) ──────────────────────────────────
+
+(defvar *notebook-url-max-bytes* (* 32 1024 1024)
+  "Largest notebook or data file ICL fetches from a URL.")
+
+(defun notebook-url-p (string)
+  "T when STRING looks like an http(s) URL."
+  (and (stringp string)
+       (let ((d (string-downcase string)))
+         (or (uiop:string-prefix-p "https://" d) (uiop:string-prefix-p "http://" d)))))
+
+(defun notebook-check-url (url)
+  "URL when it is an http(s) URL, else signal."
+  (unless (and (stringp url)
+               (or (uiop:string-prefix-p "https://" (string-downcase url))
+                   (uiop:string-prefix-p "http://" (string-downcase url))))
+    (error "Only http:// and https:// URLs can be opened: ~S" url))
+  url)
+
+(defun %url-file-name (url)
+  "The last path segment of URL, without query or fragment."
+  (let* ((end (or (position-if (lambda (c) (find c "?#")) url) (length url)))
+         (path (subseq url 0 end))
+         (slash (position #\/ path :from-end t)))
+    (if slash (subseq path (1+ slash)) path)))
+
+(defun notebook-from-url-text (url text)
+  "A read-only preview notebook from TEXT fetched from URL. An .iclnb (or any
+   text that is an :iclnb form) opens as is, with no local path; a data file is
+   stored in the notebook directory and opened through its template. Nothing is
+   run either way."
+  (let* ((name (%url-file-name url))
+         (ext (let ((d (position #\. name :from-end t))) (and d (subseq name (1+ d)))))
+         (looks-iclnb (uiop:string-prefix-p "(:iclnb" (string-left-trim '(#\Space #\Tab #\Newline #\Return) text)))
+         (nb (cond
+               ((or looks-iclnb (and ext (string-equal ext "iclnb")))
+                (let ((nb (notebook-from-string text)))
+                  (when (string= (notebook-title nb) "Untitled")
+                    (setf (notebook-title nb)
+                          (or (ignore-errors (pathname-name (pathname name))) "Untitled")))
+                  nb))
+               ((and ext (notebook-template-for (make-pathname :name "x" :type ext)))
+                (make-notebook-from-template
+                 (notebook-store-upload name (flexi-streams:string-to-octets
+                                              text :external-format :utf-8))))
+               (t (error "~A is neither a notebook nor a data file ICL has a template for."
+                         url)))))
+    (setf (notebook-preview nb) t
+          (notebook-source nb) url)
+    nb))
+
+(defun notebook-fetch-url (url)
+  "Fetch URL's body as a string (UTF-8), refusing anything over
+   *NOTEBOOK-URL-MAX-BYTES*."
+  (notebook-check-url url)
+  (multiple-value-bind (body status)
+      (uiop:symbol-call :drakma :http-request url :force-binary t :connection-timeout 20)
+    (unless (eql status 200)
+      (error "Fetching ~A failed: HTTP ~A" url status))
+    (when (> (length body) *notebook-url-max-bytes*)
+      (error "~A is larger than ~:D bytes." url *notebook-url-max-bytes*))
+    (flexi-streams:octets-to-string body :external-format :utf-8)))
+
+(defun notebook-open-url (url)
+  "Fetch URL and return a read-only preview notebook for it."
+  (notebook-from-url-text url (notebook-fetch-url url)))
