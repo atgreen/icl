@@ -154,3 +154,69 @@
   (let ((s (%chart '((:a "x") (:a "y")))))
     (is (stringp s))
     (is (null (search "vega-lite" s)))))
+
+;;; ─── Missing values (GitHub issue #49) ───────────────────────────────────────
+;;;
+;;; Lisp-Stat marks a missing value with :NA, and the CSV reader gives NIL for
+;;; an empty field. Either way the column must stay numeric.
+
+(defmacro with-stub-data-frame ((df keys columns) &body body)
+  "Run BODY with DF bound to a stand-in Lisp-Stat data-frame (KEYS and COLUMNS
+are vectors). The stand-in DATA-FRAME package exists only during BODY, so no
+other test sees a fake Lisp-Stat."
+  `(progn
+     (when (find-package "DATA-FRAME") (error "a real DATA-FRAME package is loaded"))
+     (let ((pkg (make-package "DATA-FRAME" :use '(:cl))))
+       (unwind-protect
+            (let* ((class-name (intern "DATA-FRAME" pkg))
+                   (keys-fn (intern "KEYS" pkg))
+                   (cols-fn (intern "COLUMNS" pkg)))
+              (eval `(defclass ,class-name () ((k :initarg :k :reader ,keys-fn)
+                                               (c :initarg :c :reader ,cols-fn))))
+              (let ((,df (make-instance class-name :k ,keys :c ,columns)))
+                ,@body))
+         (let ((class-name (find-symbol "DATA-FRAME" pkg)))
+           (when class-name (setf (find-class class-name) nil)))
+         (delete-package pkg)))))
+
+(test df-rows-turn-na-into-nil
+  "Rows read from a data-frame have NIL, not :NA, where a value is missing."
+  (with-stub-data-frame (df #(:mpg :hp) (vector #(21.0d0 22.8d0 21.4d0) #(110 93 :na)))
+    (let ((rows (funcall (find-symbol "%DF->ROWS" :icl-sql) df)))
+      (is (= 3 (length rows)))
+      (is (null (getf (third rows) :hp)))
+      (is (eql 93 (getf (second rows) :hp))))))
+
+(test quick-chart-plots-a-column-with-a-missing-value
+  "A numeric column with a missing value is still plotted (mpg against hp)."
+  (with-stub-data-frame (df #(:name :mpg :hp)
+                            (vector #("A" "B" "C") #(21.0d0 22.8d0 21.4d0) #(110 93 :na)))
+    (let ((h (com.inuoe.jzon:parse (%chart df))))
+      (is (string= "point" (gethash "mark" h)))
+      (is (string= "mpg" (gethash "field" (gethash "x" (gethash "encoding" h)))))
+      (is (string= "hp" (gethash "field" (gethash "y" (gethash "encoding" h))))))))
+
+;;; The grid gets its columns from the Arrow adapter, which needs cl-arrow.
+(defun %ensure-arrow-adapter ()
+  (unless (fboundp 'cl-user::icl-arrow-columns)
+    (dolist (src (list icl::*cl-arrow-bundle-source* icl::*icl-arrow-adapter-source*))
+      (with-input-from-string (s src)
+        (handler-bind ((warning #'muffle-warning)) (load s))))))
+
+(defun %arrow-type-name (specs column)
+  "The Arrow type of COLUMN in SPECS, printed (e.g. \"#<int64>\")."
+  (princ-to-string (second (find column specs :key #'first :test #'string-equal))))
+
+(test arrow-df-column-with-na-stays-numeric
+  (%ensure-arrow-adapter)
+  (with-stub-data-frame (df #(:mpg :hp) (vector #(21.0d0 22.8d0 21.4d0) #(110 93 :na)))
+    (let ((specs (cl-user::icl-arrow-columns df)))
+      (is (search "int64" (%arrow-type-name specs "HP")))
+      (is (search "double" (%arrow-type-name specs "MPG"))))))
+
+(test arrow-plist-column-with-nil-stays-numeric
+  "An empty CSV field (NIL in the row) is a null, not text."
+  (%ensure-arrow-adapter)
+  (let ((specs (cl-user::icl-arrow-columns
+                '((:mpg 21.0d0 :hp 110) (:mpg 22.8d0 :hp 93) (:mpg 21.4d0 :hp nil)))))
+    (is (search "int64" (%arrow-type-name specs "HP")))))

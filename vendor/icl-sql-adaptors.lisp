@@ -290,7 +290,9 @@ the built-in reader. SEPARATOR overrides the one chosen from the extension."
          (cols (coerce (funcall (find-symbol "COLUMNS" "DATA-FRAME") df) 'list))
          (n (if cols (length (elt cols 0)) 0)))
     (loop for i below n
-          collect (loop for k in keys for col in cols append (list k (elt col i))))))
+          ;; Lisp-Stat's missing value is :NA. A row has NIL there.
+          collect (loop for k in keys for col in cols for v = (elt col i)
+                        append (list k (if (eq v :na) nil v))))))
 
 (defun %make-vellum (rows)
   "A vellum table from ROWS, or NIL if vellum is absent."
