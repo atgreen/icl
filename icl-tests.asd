@@ -28,6 +28,8 @@
                  (:file "editor-tests")
                  (:file "inspector-tests")
                  (:file "notebook-tests")
+                 (:file "notebook-io-tests")
+                 (:file "notebook-csv-tests")
                  (:file "input-tests"))))
   :perform (test-op (o c)
              (symbol-call :fiveam :run! :icl-tests)))

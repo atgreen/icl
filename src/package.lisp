@@ -18,6 +18,8 @@
    #:register-notebook-template
    #:notebook-template-for
    #:make-notebook-from-template
+   #:*notebook-directory*
+   #:*notebook-max-saved-output-bytes*
 
    ;; ,sql sources — attach SQLite/Postgres/DuckDB (global sources via ~/.iclrc)
    #:*sql-sources*

@@ -19,3 +19,7 @@
 (defun run-tests ()
   "Run all ICL tests."
   (run! 'icl-tests))
+
+;;; Copying text in the editor must not touch the real system clipboard while
+;;; the tests run (and must never wait on wl-copy/xclip; see icl-mlz).
+(setf icl::*system-clipboard-p* nil)

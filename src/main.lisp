@@ -435,31 +435,15 @@ declared with DEFVAR pick up the override. Returns the output path."
       ;; (see the terminal-ready websocket handler).
       (when notebook-mode
         (setf *current-notebook*
-              (let ((ext (and notebook-file
-                              (pathname-type (pathname notebook-file)))))
-                (cond
-                  ;; An existing .iclnb notebook: open it.
-                  ((and notebook-file (probe-file notebook-file)
-                        ext (string-equal ext "iclnb"))
-                   (load-notebook notebook-file))
-                  ;; An existing data file with a registered template: scaffold a
-                  ;; fresh notebook that loads it (saved as a sibling *.iclnb).
-                  ((and notebook-file (probe-file notebook-file)
-                        (notebook-template-for notebook-file))
-                   (make-notebook-from-template notebook-file))
-                  ;; An existing file we don't recognise: point the user at the
-                  ;; template mechanism instead of failing obscurely.
-                  ((and notebook-file (probe-file notebook-file))
-                   (format *error-output*
-                           "~&icl: no notebook template for .~A files. Register one ~
-                            in ~~/.iclrc, e.g.~%  (icl:register-notebook-template ~
-                            ~S (lambda (path) ...))~%" ext ext)
-                   (uiop:quit 1))
-                  ;; Nothing (or a not-yet-existing path): a new empty notebook.
-                  (t
-                   (let ((nb (make-notebook :path notebook-file)))
-                     (notebook-add-cell nb :kind :code :source "")
-                     nb))))))
+              ;; One dispatch for every way of opening: an .iclnb opens, a data
+              ;; file with a template scaffolds a notebook that loads it, no file
+              ;; (or a new path) gives an empty notebook.
+              (handler-case (if (and notebook-file (notebook-url-p notebook-file))
+                                (notebook-open-url notebook-file)
+                                (notebook-for-path notebook-file))
+                (error (e)
+                  (format *error-output* "~&icl: ~A~%" e)
+                  (uiop:quit 1)))))
       (format t "Starting ICL browser interface...~%")
       (let ((url (start-browser :open-browser (not no-open))))
         (if no-open

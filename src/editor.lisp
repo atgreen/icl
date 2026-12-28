@@ -966,6 +966,10 @@
     ((program-exists-p "xclip") '("xclip" "-selection" "clipboard"))
     (t nil)))
 
+(defvar *system-clipboard-p* t
+  "When true, copies also go to the system clipboard through wl-copy, xclip,
+pbcopy or clip. Tests bind it to NIL so they leave the real clipboard alone.")
+
 (defun copy-text-to-clipboard (text)
   "Copy TEXT to the clipboard via OSC 52 and, when available, a platform tool."
   (when (and text (plusp (length text)))
@@ -973,14 +977,19 @@
       (ignore-errors
         (format t "~C]52;c;~A~C\\" #\Escape (%base64-utf8 text) #\Escape)
         (force-output)))
-    (ignore-errors
-      (let ((cmd (%clipboard-command)))
-        (when cmd
-          (uiop:run-program cmd
-                            :input (make-string-input-stream text)
-                            :output nil
-                            :error-output nil
-                            :ignore-error-status t)))))
+    (when *system-clipboard-p*
+      (ignore-errors
+        (let ((cmd (%clipboard-command)))
+          (when cmd
+            ;; Don't wait for the tool: wl-copy and xclip keep running to own
+            ;; the selection, and waiting on them froze the editor (icl-mlz).
+            ;; Feed it the text, close its input, and reap it on a thread.
+            (let ((proc (uiop:launch-program cmd :input :stream
+                                                 :output nil :error-output nil)))
+              (with-open-stream (in (uiop:process-info-input proc))
+                (write-string text in))
+              (bt:make-thread (lambda () (ignore-errors (uiop:wait-process proc)))
+                              :name "clipboard-reaper")))))))
   t)
 
 (defun handle-mouse (buf key)

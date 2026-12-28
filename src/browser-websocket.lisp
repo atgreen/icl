@@ -512,12 +512,43 @@
           ((string= type "save-notebook")
            (let ((path (gethash "path" json))
                  (title (gethash "title" json))
-                 (cells (gethash "cells" json)))
-             (when path
+                 (cells (gethash "cells" json))
+                 (save-id (gethash "saveId" json)))
+             (if (and (stringp path) (plusp (length path)))
+                 (bt:make-thread
+                  (lambda ()
+                    (notebook-handle-save client path title cells save-id))
+                  :name "notebook-save-handler")
+                 (%send-json client (%notebook-reply "notebook-error"
+                                                     "message" "The notebook has no path to save to."
+                                                     "saveId" save-id)))))
+
+          ;; Notebook: New / Open / list files / upload / open a URL
+          ((string= type "notebook-new")
+           (bt:make-thread (lambda () (notebook-handle-open client (lambda () (notebook-for-path nil))))
+                           :name "notebook-open-handler"))
+          ((string= type "notebook-open")
+           (let ((path (gethash "path" json)))
+             (when (and (stringp path) (plusp (length path)))
                (bt:make-thread
                 (lambda ()
-                  (notebook-handle-save client path title cells))
-                :name "notebook-save-handler"))))
+                  (notebook-handle-open client
+                                        (lambda ()
+                                          (if (notebook-url-p path)
+                                              (notebook-open-url path)
+                                              (notebook-for-path (uiop:native-namestring
+                                                                  (uiop:parse-native-namestring path)))))))
+                :name "notebook-open-handler"))))
+          ((string= type "notebook-list")
+           (bt:make-thread (lambda () (notebook-handle-list client)) :name "notebook-list-handler"))
+          ((string= type "notebook-upload")
+           (let ((name (gethash "name" json))
+                 (data (gethash "data" json)))
+             (when (and (stringp name) (stringp data))
+               (bt:make-thread
+                (lambda ()
+                  (notebook-handle-open client (lambda () (notebook-upload->notebook name data))))
+                :name "notebook-upload-handler"))))
 
           ;; Get coverage file detail (on-demand parsing)
           ((string= type "get-coverage-file-detail")
@@ -1168,6 +1199,63 @@ pre { margin: 0; font-family: 'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono',
   "Convert a list of OUTPUTS to a JSON array (vector)."
   (coerce (mapcar #'notebook-output->wire outputs) 'vector))
 
+(defparameter +notebook-text-output-kinds+
+  '(("value" . :value) ("stdout" . :stdout) ("error" . :error)
+    ("markdown" . :markdown) ("html" . :html) ("svg" . :svg)
+    ("vega-lite" . :vega-lite) ("mermaid" . :mermaid) ("json" . :json)
+    ("image" . :image) ("arrow" . :arrow) ("omitted" . :omitted))
+  "Output kinds whose wire form is just a string payload.")
+
+(defparameter +notebook-widget-keys+
+  '("control" "symbol" "value" "min" "max" "step" "label" "choices")
+  "Fields a :widget output may carry on the wire.")
+
+(defun %wire-atom (x)
+  "A JSON scalar from the browser as a Lisp value: null -> NIL, others as is;
+   anything structured becomes its printed text."
+  (cond ((or (null x) (eq x 'null)) nil)
+        ((or (stringp x) (realp x) (eq x t)) x)
+        (t (princ-to-string x))))
+
+(defun %wire-array-p (x)
+  "T for a JSON array from the browser (a vector, but not a string)."
+  (and (vectorp x) (not (stringp x))))
+
+(defun %wire-list (x)
+  "The elements of the JSON array X as a list, or NIL when X is not an array."
+  (if (%wire-array-p x) (coerce x 'list) '()))
+
+(defun notebook-wire->output (h)
+  "The output blob for H, a parsed wire output from the browser (the reverse of
+   NOTEBOOK-OUTPUT->WIRE), or NIL when H is not a well-formed output."
+  (when (hash-table-p h)
+    (let* ((kind (gethash "kind" h))
+           (text-kind (and (stringp kind)
+                           (rest (assoc kind +notebook-text-output-kinds+ :test #'string=)))))
+      (cond
+        (text-kind
+         (let ((payload (gethash "payload" h)))
+           (when (stringp payload) (make-cell-output text-kind payload))))
+        ((equal kind "table")
+         (make-cell-output
+          :table (list :columns (mapcar #'%wire-atom (%wire-list (gethash "columns" h)))
+                       :rows (mapcar (lambda (r) (mapcar #'%wire-atom (%wire-list r)))
+                                     (%wire-list (gethash "rows" h))))))
+        ((equal kind "hash-table")
+         (make-cell-output
+          :hash-table (list :count (let ((c (gethash "count" h))) (if (integerp c) c 0))
+                            :entries (mapcar (lambda (e) (mapcar #'%wire-atom (%wire-list e)))
+                                             (%wire-list (gethash "entries" h))))))
+        ((equal kind "widget")
+         (make-cell-output
+          :widget (loop for k in +notebook-widget-keys+
+                        for v = (gethash k h)
+                        when (nth-value 1 (gethash k h))
+                          append (list (intern (string-upcase k) :keyword)
+                                       (if (%wire-array-p v) (mapcar #'%wire-atom (coerce v 'list))
+                                           (%wire-atom v))))))
+        (t nil)))))
+
 (defun notebook-cell->wire (cell)
   "Convert a notebook CELL to a JSON-friendly hash-table."
   (let ((h (make-hash-table :test 'equal)))
@@ -1182,19 +1270,30 @@ pre { margin: 0; font-family: 'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono',
       (setf (gethash "tags" h) (coerce (notebook-cell-tags cell) 'vector)))
     h))
 
-(defun open-notebook-panel (nb)
-  "Send a message to the browser to open NB as a notebook panel."
+(defun notebook-open-message (nb)
+  "The open-notebook message (a hash-table) that shows NB in the browser."
+  (let ((obj (make-hash-table :test 'equal)))
+    (setf (gethash "type" obj) "open-notebook"
+          (gethash "title" obj) (notebook-title nb)
+          (gethash "path" obj) (let ((p (notebook-path nb)))
+                                 (if p (namestring p) ""))
+          ;; Where the notebook saves when it has no path yet (a URL preview).
+          (gethash "defaultPath" obj) (namestring (notebook-default-path))
+          (gethash "notebookDir" obj) (namestring (notebook-directory))
+          (gethash "preview" obj) (and (notebook-preview nb) t)
+          (gethash "source" obj) (or (notebook-source nb) "")
+          (gethash "cells" obj) (coerce (mapcar #'notebook-cell->wire
+                                                (notebook-cell-list nb))
+                                        'vector))
+    obj))
+
+(defun open-notebook-panel (nb &key client)
+  "Send a message to the browser to open NB as a notebook panel: to CLIENT, or
+   to every connected client when CLIENT is NIL."
   (when *repl-resource*
-    (dolist (client (hunchensocket:clients *repl-resource*))
-      (let ((obj (make-hash-table :test 'equal)))
-        (setf (gethash "type" obj) "open-notebook"
-              (gethash "title" obj) (notebook-title nb)
-              (gethash "path" obj) (let ((p (notebook-path nb)))
-                                     (if p (namestring p) ""))
-              (gethash "cells" obj) (coerce (mapcar #'notebook-cell->wire
-                                                    (notebook-cell-list nb))
-                                            'vector))
-        (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj))))))
+    (let ((text (com.inuoe.jzon:stringify (notebook-open-message nb))))
+      (dolist (c (if client (list client) (hunchensocket:clients *repl-resource*)))
+        (hunchensocket:send-text-message c text)))))
 
 (defvar *notebook-eval-lock* (bt:make-lock "notebook-eval")
   "Serializes cell evaluation so a cell's eval and the classification of its
@@ -1365,38 +1464,114 @@ and lazily define cl-user::out so notebook cells can retrieve prior values with
               (gethash "message" obj) (princ-to-string e))
         (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj))))))
 
-(defun notebook-handle-save (client path title cells)
-  "Build a notebook from the CELLS payload and save it to PATH.
-   CELLS is the parsed JSON array (a vector of hash-tables with kind/source)."
+(defun %wire-tags (tg)
+  "Distinct, non-empty tag strings from the browser's TG array."
+  (when (and tg (or (vectorp tg) (listp tg)))
+    (remove-duplicates
+     (loop for x across (coerce tg 'vector)
+           when (and (stringp x) (plusp (length x))) collect x)
+     :test #'string=)))
+
+(defun notebook-from-wire (path title cells)
+  "Build a notebook for PATH from the browser's CELLS payload (a vector of
+   hash-tables with kind/source/viewConfig/tags/execCount/outputs)."
+  (let ((nb (make-notebook
+             :title (unless (or (null title) (not (stringp title)) (string= title "Untitled"))
+                      title)
+             :path path)))
+    (loop for c across (if (vectorp cells) cells #())
+          when (hash-table-p c)
+            do (let ((cell (notebook-add-cell
+                            nb
+                            :kind (if (equal (gethash "kind" c "code") "markdown")
+                                      :markdown :code)
+                            :source (let ((src (gethash "source" c))) (if (stringp src) src ""))
+                            :view-config (let ((vc (gethash "viewConfig" c)))
+                                           (and vc (stringp vc) (plusp (length vc)) vc))
+                            :tags (%wire-tags (gethash "tags" c)))))
+                 (let ((n (gethash "execCount" c)))
+                   (when (and (integerp n) (typep n 'fixnum) (plusp n))
+                     (setf (notebook-cell-exec-count cell) n)))
+                 (setf (notebook-cell-outputs cell)
+                       (remove nil (map 'list #'notebook-wire->output
+                                        (let ((o (gethash "outputs" c)))
+                                          (if (vectorp o) o #())))))))
+    nb))
+
+(defun %notebook-reply (type &rest kv)
+  "A reply message of TYPE with the KV pairs whose values are non-NIL."
+  (let ((obj (make-hash-table :test 'equal)))
+    (setf (gethash "type" obj) type)
+    (loop for (k v) on kv by #'cddr when v do (setf (gethash k obj) v))
+    obj))
+
+(defun notebook-save-from-wire (path title cells save-id)
+  "Save the browser's notebook (CELLS) to PATH and return the reply message: a
+   notebook-saved, or a notebook-error, each echoing SAVE-ID so the browser can
+   tell which save it answers."
   (handler-case
-      (let ((nb (make-notebook
-                 :title (unless (or (null title) (string= title "Untitled")) title)
-                 :path path)))
-        (loop for c across cells
-              do (notebook-add-cell
-                  nb
-                  :kind (if (string-equal (gethash "kind" c "code") "markdown")
-                            :markdown :code)
-                  :source (or (gethash "source" c) "")
-                  :view-config (let ((vc (gethash "viewConfig" c)))
-                                 (and vc (stringp vc) (plusp (length vc)) vc))
-                  :tags (let ((tg (gethash "tags" c)))
-                          (when (and tg (or (vectorp tg) (listp tg)))
-                            (remove-duplicates
-                             (loop for x across (coerce tg 'vector)
-                                   when (and (stringp x) (plusp (length x))) collect x)
-                             :test #'string=)))))
+      (let ((nb (notebook-from-wire path title cells)))
         (save-notebook nb path)
         (setf *current-notebook* nb)
-        (let ((obj (make-hash-table :test 'equal)))
-          (setf (gethash "type" obj) "notebook-saved"
-                (gethash "path" obj) (namestring (notebook-path nb)))
-          (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj))))
+        (%notebook-reply "notebook-saved"
+                         "path" (namestring (notebook-path nb))
+                         "saveId" save-id))
     (error (e)
-      (let ((obj (make-hash-table :test 'equal)))
-        (setf (gethash "type" obj) "notebook-error"
-              (gethash "message" obj) (princ-to-string e))
-        (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj))))))
+      (%notebook-reply "notebook-error"
+                       "message" (princ-to-string e)
+                       "saveId" save-id))))
+
+(defun %send-json (client obj)
+  "Send OBJ to CLIENT as JSON text."
+  (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj)))
+
+(defun notebook-handle-save (client path title cells &optional save-id)
+  "Save the notebook the browser sent and answer CLIENT."
+  (%send-json client (notebook-save-from-wire path title cells save-id)))
+
+(defun notebook-handle-open (client thunk)
+  "Open the notebook THUNK returns in CLIENT's browser, or report its error."
+  (handler-case
+      (let ((nb (funcall thunk)))
+        (setf *current-notebook* nb)
+        (open-notebook-panel nb :client client))
+    (error (e)
+      (%send-json client (%notebook-reply "notebook-error"
+                                          "message" (princ-to-string e)
+                                          "context" "open")))))
+
+(defun notebook-handle-list (client)
+  "Send CLIENT the notebooks and data files it can open."
+  (handler-case
+      (%send-json
+       client
+       (%notebook-reply
+        "notebook-files"
+        "dir" (namestring (notebook-directory))
+        "files" (coerce (mapcar (lambda (e)
+                                  (let ((h (make-hash-table :test 'equal)))
+                                    (setf (gethash "name" h) (getf e :name)
+                                          (gethash "path" h) (getf e :path)
+                                          (gethash "kind" h) (getf e :kind)
+                                          (gethash "dir" h) (getf e :dir))
+                                    h))
+                                (notebook-list-files))
+                        'vector)))
+    (error (e)
+      (%send-json client (%notebook-reply "notebook-error" "message" (princ-to-string e))))))
+
+(defun notebook-upload->notebook (name base64)
+  "Store an uploaded file (NAME, contents BASE64) in the notebook directory and
+   return the notebook that opens it."
+  (let ((octets (cl-base64:base64-string-to-usb8-array base64)))
+    (when (> (length octets) *notebook-url-max-bytes*)
+      (error "~A is larger than ~:D bytes." name *notebook-url-max-bytes*))
+    (let ((path (notebook-store-upload name octets)))
+      (handler-case (notebook-for-path path)
+        (error (e)
+          ;; Not something we can open: don't leave the copy lying around.
+          (ignore-errors (delete-file path))
+          (error e))))))
 
 (defun open-image-panel (title image-url content-type source-expr)
   "Send message to browser to open an image visualization panel."
