@@ -135,10 +135,9 @@
   ;; Start keepalive to prevent connection timeouts
   (start-ws-keepalive)
   ;; Send current theme to newly connected client
+  ;; (The REPL thread starts later, when the terminal sends 'terminal-ready'.)
   (when *current-browser-theme*
-    (send-browser-theme-to-client client *current-browser-theme*))
-  ;; REPL thread will be started when terminal sends 'terminal-ready'
-  )
+    (send-browser-theme-to-client client *current-browser-theme*)))
 
 (defmethod hunchensocket:client-disconnected ((resource repl-resource) client)
   (declare (ignore client))

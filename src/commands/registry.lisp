@@ -43,7 +43,7 @@ First string in BODY is documentation."
          (docstring (when (stringp (first body)) (first body)))
          (actual-body (if docstring (rest body) body)))
     `(progn
-       (defun ,fn-name (,@args)
+       (defun ,fn-name ,args
          ,@(when docstring (list docstring))
          ,@actual-body)
        (register-command ',primary ',aliases ',args #',fn-name ,docstring)
@@ -122,6 +122,10 @@ First string in BODY is documentation."
     (setf *evaluating-session* *current-session*))
   ;; Keep backward compat for old mechanism
   (set-active-repl-output *standard-output*)
+  ;; Note: We intentionally do NOT clear *evaluating-session* here.
+  ;; Backend output can arrive asynchronously after the command returns.
+  ;; Keeping *evaluating-session* set ensures delayed output goes to the
+  ;; correct session. It will be updated when a new evaluation starts.
   (unwind-protect
        (let* ((line (string-trim '(#\Space #\Tab) (subseq input 1))) ; Remove leading comma
               (parts (split-command-line line))
@@ -136,9 +140,4 @@ First string in BODY is documentation."
                      (error (e)
                        (format *error-output* "~&Command error: ~A~%" e)))
                    (format *error-output* "~&Unknown command: ,~A~%Type ,help for available commands.~%"
-                           cmd-name)))))
-    ;; Note: We intentionally do NOT clear *evaluating-session* here.
-    ;; Backend output can arrive asynchronously after the command returns.
-    ;; Keeping *evaluating-session* set ensures delayed output goes to the
-    ;; correct session. It will be updated when a new evaluation starts.
-    ))
+                           cmd-name)))))))

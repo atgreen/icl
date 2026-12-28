@@ -148,7 +148,7 @@
                       ;; Check if preceded by #p or #P
                       (when (and (>= i 2)
                                  (char= (char line (- i 2)) #\#)
-                                 (char-equal (char line (- i 1)) #\p))
+                                 (char-equal (char line (1- i)) #\p))
                         (setf is-pathname-literal t))))))
              (incf i))
     (when in-string
@@ -785,8 +785,8 @@
              (show-scrollbar (> total max-visible))
              (scrollbar-char (if show-scrollbar
                                  (if (scrollbar-at-position-p i scroll visible-count total)
-                                     #\FULL_BLOCK
-                                     #\LIGHT_SHADE)
+                                     (code-char #x2588)  ; FULL BLOCK
+                                     (code-char #x2591)) ; LIGHT SHADE
                                  #\Space)))
         (format t "~%")
         (incf lines-printed)

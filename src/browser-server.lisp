@@ -183,7 +183,14 @@
    - api.github.com needed for \"Check for Updates\" feature
    - cdn.jsdelivr.net needed for Monaco editor (coverage panel)
    - frame-ancestors: ICL itself (the flame graph panel), and each *EMBED-ORIGINS*"
-  (format nil "default-src 'self'; script-src 'self' 'unsafe-eval' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' blob: data:; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' ws://127.0.0.1:* wss://127.0.0.1:* https://api.github.com https://cdn.jsdelivr.net; frame-ancestors 'self'~{ ~A~}; worker-src 'self' blob: https://cdn.jsdelivr.net;"
+  (format nil "default-src 'self'; ~
+               script-src 'self' 'unsafe-eval' https://cdn.jsdelivr.net; ~
+               style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; ~
+               img-src 'self' blob: data:; ~
+               font-src 'self' data: https://cdn.jsdelivr.net; ~
+               connect-src 'self' ws://127.0.0.1:* wss://127.0.0.1:* https://api.github.com https://cdn.jsdelivr.net; ~
+               frame-ancestors 'self'~{ ~A~}; ~
+               worker-src 'self' blob: https://cdn.jsdelivr.net;"
           *embed-origins*))
 
 (defun set-security-headers ()
