@@ -204,7 +204,13 @@ uploads, file listing and URL preview for notebooks"
            (p (icl::notebook-store-upload "data.csv" (%octets (format nil "a,b~%1,2~%")))))
       (is (equal (pathname-directory d) (pathname-directory p)))
       (is (string= "data" (pathname-name p)))
-      (is (string= (format nil "a,b~%1,2~%") (uiop:read-file-string p))))))
+      ;; Compare bytes: the upload must be stored exactly as sent, and text
+      ;; reads would translate line endings on Windows.
+      (is (equalp (%octets (format nil "a,b~%1,2~%"))
+                  (with-open-file (in p :element-type '(unsigned-byte 8))
+                    (let ((v (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                      (read-sequence v in)
+                      v)))))))
 
 (test upload-never-overwrites
   (with-tmp-dir (d)
