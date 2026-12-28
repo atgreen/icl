@@ -283,3 +283,49 @@ uploads, file listing and URL preview for notebooks"
       ;; The load must not signal when Lisp-Stat is missing.
       (is (search "handler-case" (first srcs)))
       (is (some (lambda (s) (search "icl-sql:quick-chart" s)) srcs)))))
+
+;;; ─── Large browser messages ──────────────────────────────────────────────────
+
+(test large-browser-message-parses
+  "A message with a string over jzon's default 1 MiB limit still parses: a save
+   with a big output, or an upload of a file over ~768 KB, must not be dropped."
+  (let* ((big (make-string (* 2 1024 1024) :initial-element #\a))
+         (text (com.inuoe.jzon:stringify
+                (%jobj "type" "notebook-upload" "name" "big.csv" "data" big)))
+         (json (icl::parse-browser-message text)))
+    (is (hash-table-p json))
+    (is (string= "notebook-upload" (gethash "type" json)))
+    (is (= (length big) (length (gethash "data" json))))))
+
+(test malformed-browser-message-is-nil
+  (is (null (icl::parse-browser-message "{not json")))
+  (is (null (icl::parse-browser-message "[1,2]"))))
+
+;;; ─── Run queue ───────────────────────────────────────────────────────────────
+
+(test notebook-runs-happen-one-at-a-time-in-order
+  "Cells sent together (Run all) run in the order sent, never overlapping, even
+   when an earlier one takes longer."
+  (let ((log '()) (lock (bt:make-lock)) (active 0) (overlap nil)
+        (done (bt:make-semaphore)))
+    (loop for (n delay) in '((1 0.3) (2 0.1) (3 0))
+          do (let ((n n) (delay delay))
+               (icl::notebook-enqueue-run
+                (lambda ()
+                  (bt:with-lock-held (lock)
+                    (when (plusp active) (setf overlap t))
+                    (incf active))
+                  (sleep delay)
+                  (bt:with-lock-held (lock) (decf active) (push n log))
+                  (bt:signal-semaphore done)))))
+    (dotimes (i 3) (bt:wait-on-semaphore done :timeout 10))
+    (is (equal '(1 2 3) (reverse log)))
+    (is (not overlap))))
+
+(test notebook-run-queue-survives-an-error
+  "A job that signals does not stop the jobs after it."
+  (let ((done (bt:make-semaphore)) (ran nil))
+    (icl::notebook-enqueue-run (lambda () (error "boom")))
+    (icl::notebook-enqueue-run (lambda () (setf ran t) (bt:signal-semaphore done)))
+    (bt:wait-on-semaphore done :timeout 10)
+    (is-true ran)))

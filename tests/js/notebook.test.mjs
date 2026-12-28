@@ -32,7 +32,9 @@ function loadNotebook() {
   return { nb: sandbox, listeners };
 }
 
-// A tracker driven by a fake clock, recording what it sends.
+// A tracker driven by a fake clock, recording what it sends. Its reply
+// timeout is never fired by fire(); one test below covers it on its own.
+const NO_REPLY_MS = 999999;
 function makeTracker(nb, opts = {}) {
   const sent = [];
   const timers = new Map();
@@ -42,13 +44,17 @@ function makeTracker(nb, opts = {}) {
     canSave: opts.canSave || (() => true),
     schedule: (fn, ms) => { const id = ++seq; timers.set(id, { fn, ms }); return id; },
     cancel: (id) => timers.delete(id),
+    replyTimeoutMs: NO_REPLY_MS,
   });
-  const fire = () => {             // run every pending timer once
-    const pending = [...timers.entries()];
-    timers.clear();
+  const fire = () => {             // run every pending timer once, except reply timeouts
+    const pending = [...timers.entries()].filter(([, t]) => t.ms !== NO_REPLY_MS);
+    for (const [id] of pending) timers.delete(id);
     for (const [, { fn }] of pending) fn();
   };
-  return { t, sent, timers, fire };
+  const saveTimers = () => new Map([...timers].filter(([, t]) => t.ms !== NO_REPLY_MS));
+  // A live view of the pending save/retry timers (reply timeouts left out).
+  const view = { get size() { return saveTimers().size; }, values: () => saveTimers().values() };
+  return { t, sent, timers: view, fire };
 }
 
 const { nb, listeners } = loadNotebook();
@@ -118,6 +124,35 @@ test('a failed save stays dirty, reports the error and retries with backoff', ()
   assert.equal(t.state(), 'saved');
   assert.equal(t.error, null);
   assert.equal(t.backoffMs, 0);
+});
+
+test('a save that gets no reply in time counts as failed and is retried', () => {
+  const sent = [];
+  const timers = new Map();
+  let seq = 0;
+  const t = new nb.NbSaveTracker({
+    send: (id) => sent.push(id),
+    schedule: (fn, ms) => { const id = ++seq; timers.set(id, { fn, ms }); return id; },
+    cancel: (id) => timers.delete(id),
+    replyTimeoutMs: 30000,
+  });
+  const fire = (ms) => {
+    for (const [id, tm] of [...timers.entries()]) if (tm.ms === ms) { timers.delete(id); tm.fn(); }
+  };
+  t.markDirty();
+  fire(2000);                          // debounce -> save 1 sent
+  assert.deepEqual(sent, [1]);
+  assert.ok([...timers.values()].some(tm => tm.ms === 30000), 'a reply timeout is armed');
+  fire(30000);                         // no reply arrives
+  assert.equal(t.state(), 'error');
+  assert.match(t.error, /no reply/i);
+  fire(2000);                          // backoff retry
+  assert.deepEqual(sent, [1, 2]);
+  t.onSaved(1);                        // a late reply to the abandoned save is ignored
+  assert.equal(t.state(), 'saving');
+  t.onSaved(2);
+  assert.equal(t.state(), 'saved');
+  assert.ok(![...timers.values()].some(tm => tm.ms === 30000), 'the timeout is cleared by the reply');
 });
 
 test('backoff is capped', () => {
