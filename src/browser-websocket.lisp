@@ -1386,6 +1386,7 @@ and lazily define cl-user::out so notebook cells can retrieve prior values with
 (defvar *notebook-run-worker* nil "The thread that runs queued jobs, or NIL.")
 
 (defun %notebook-run-worker-loop ()
+  "Run queued jobs forever, oldest first, waiting while the queue is empty."
   (loop
     (let ((job (bt:with-lock-held (*notebook-run-lock*)
                  (loop until *notebook-run-jobs*
