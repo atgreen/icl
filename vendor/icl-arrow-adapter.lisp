@@ -71,7 +71,9 @@ column NAME and its NA-substituted VALUES."
                 (loop for k across (coerce keys 'vector)
                       for c across (coerce cols 'vector)
                       collect (%icl-arrow-column-spec
-                               (princ-to-string k) (coerce c 'list)))))))))))
+                               (princ-to-string k)
+                               ;; Lisp-Stat's missing value is :NA.
+                               (substitute *icl-arrow-na* :na (coerce c 'list))))))))))))
 
 ;;; --- list of plists / alists ----------------------------------------------
 
@@ -98,9 +100,11 @@ column NAME and its NA-substituted VALUES."
             (loop for col in columns
                   collect (%icl-arrow-column-spec
                            col
+                           ;; A missing key and a NIL value are both missing
+                           ;; cells (CSV readers give NIL for an empty field).
                            (mapcar (lambda (r)
                                      (let ((cell (assoc col r :test #'string=)))
-                                       (if cell (cdr cell) *icl-arrow-na*)))
+                                       (if (and cell (cdr cell)) (cdr cell) *icl-arrow-na*)))
                                    rows)))))))))
 
 ;;; --- vellum table ----------------------------------------------------------
