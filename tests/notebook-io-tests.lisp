@@ -103,11 +103,15 @@ uploads, file listing and URL preview for notebooks"
 
 (test save-error-reply-carries-save-id
   "A failed save answers notebook-error with the same saveId."
-  (let ((reply (icl::notebook-save-from-wire
-                "/nonexistent-dir-icl-test/\0bad/nb.iclnb" "x" (%wire-cells) 9)))
-    (is (string= "notebook-error" (gethash "type" reply)))
-    (is (eql 9 (gethash "saveId" reply)))
-    (is (stringp (gethash "message" reply)))))
+  (with-tmp-dir (d)
+    ;; A path under an ordinary file can't be created on any OS.
+    (let* ((blocker (%write-file (merge-pathnames "blocker" d) "x"))
+           (reply (icl::notebook-save-from-wire
+                   (merge-pathnames "sub/nb.iclnb" (uiop:ensure-directory-pathname blocker))
+                   "x" (%wire-cells) 9)))
+      (is (string= "notebook-error" (gethash "type" reply)))
+      (is (eql 9 (gethash "saveId" reply)))
+      (is (stringp (gethash "message" reply))))))
 
 (test save-caps-large-outputs
   "An output over the size cap is saved as a marker saying it was left out."
@@ -197,12 +201,16 @@ uploads, file listing and URL preview for notebooks"
 (test upload-writes-into-notebook-directory
   (with-tmp-dir (d)
     (let* ((icl::*notebook-directory* d)
-           (p (icl::notebook-store-upload "data.csv" (%octets "a,b
-1,2
-"))))
+           (p (icl::notebook-store-upload "data.csv" (%octets (format nil "a,b~%1,2~%")))))
       (is (equal (pathname-directory d) (pathname-directory p)))
       (is (string= "data" (pathname-name p)))
-      (is (string= (format nil "a,b~%1,2~%") (uiop:read-file-string p))))))
+      ;; Compare bytes: the upload must be stored exactly as sent, and text
+      ;; reads would translate line endings on Windows.
+      (is (equalp (%octets (format nil "a,b~%1,2~%"))
+                  (with-open-file (in p :element-type '(unsigned-byte 8))
+                    (let ((v (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                      (read-sequence v in)
+                      v)))))))
 
 (test upload-never-overwrites
   (with-tmp-dir (d)
