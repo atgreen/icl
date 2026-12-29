@@ -93,6 +93,10 @@
     (setf *evaluating-session* *current-session*))
   ;; Keep backward compat for old mechanism
   (set-active-repl-output *standard-output*)
+  ;; Note: We intentionally do NOT clear *evaluating-session* here.
+  ;; Backend output can arrive asynchronously after backend-eval returns.
+  ;; Keeping *evaluating-session* set ensures delayed output goes to the
+  ;; correct session. It will be updated when a new evaluation starts.
   (unwind-protect
        ;; Try to read form locally for hooks/history, but don't fail if it doesn't work
        ;; (e.g., if the form uses packages only defined in the backend)
@@ -188,9 +192,4 @@
           (format *error-output* "~&~A~%" (colorize "  Use ,bt for backtrace, ,debug for interactive debugger" *color-dim*)))
         ;; Optionally invoke error hook
         (when *error-hook*
-          (funcall *error-hook* e)))))
-    ;; Note: We intentionally do NOT clear *evaluating-session* here.
-    ;; Backend output can arrive asynchronously after backend-eval returns.
-    ;; Keeping *evaluating-session* set ensures delayed output goes to the
-    ;; correct session. It will be updated when a new evaluation starts.
-    ))
+          (funcall *error-hook* e)))))))

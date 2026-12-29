@@ -18,7 +18,9 @@
 ;;; so a pure-asset edit (e.g. assets/notebook.js) wouldn't invalidate the fasl.
 ;;; Declare the asset files as extra compile inputs so editing one forces
 ;;; embedded-assets.lisp to recompile — and thus re-embed — on the next build.
-(defclass asset-embedding-file (asdf:cl-source-file) ())
+(defclass asset-embedding-file (asdf:cl-source-file) ()
+  (:documentation "A source file that embeds assets/*.js and *.css, so it
+recompiles when any of them changes."))
 (defmethod asdf:input-files ((op asdf:compile-op) (c asset-embedding-file))
   (append (call-next-method)
           (ignore-errors
@@ -30,7 +32,9 @@
 ;;; Likewise, `embedded-cl-arrow' bakes vendor/*.lisp (the cl-arrow bundle and the
 ;;; ICL adapter) into the image at compile/load time; declare them as extra compile
 ;;; inputs so editing a vendored source re-embeds it on the next build.
-(defclass vendor-embedding-file (asdf:cl-source-file) ())
+(defclass vendor-embedding-file (asdf:cl-source-file) ()
+  (:documentation "A source file that embeds vendor/*.lisp, so it recompiles
+when any of them changes."))
 (defmethod asdf:input-files ((op asdf:compile-op) (c vendor-embedding-file))
   (append (call-next-method)
           (ignore-errors

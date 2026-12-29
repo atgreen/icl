@@ -173,7 +173,7 @@
         ;; Newline string - end of current entry
         ((newline-string-p item)
          (when (or current-label current-value)
-           (let ((entry (list (string-trim '(#\Space #\Tab #\: ) (ensure-string current-label))
+           (let ((entry (list (string-trim '(#\Space #\Tab #\:) (ensure-string current-label))
                               (string-trim '(#\Space #\Tab) (ensure-string current-value))
                               current-action)))
              (inspector-log "parse-inspector-content: pushing entry: ~S" entry)

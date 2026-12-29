@@ -47,8 +47,13 @@
   "Build an output blob of KIND (a keyword) carrying PAYLOAD."
   (list :kind kind :payload payload))
 
-(defun cell-output-kind (output) (getf output :kind))
-(defun cell-output-payload (output) (getf output :payload))
+(defun cell-output-kind (output)
+  "The kind keyword of OUTPUT, e.g. :value or :table."
+  (getf output :kind))
+
+(defun cell-output-payload (output)
+  "The payload of OUTPUT: a string, or a plist for structured kinds."
+  (getf output :payload))
 
 ;;; ─────────────────────────────────────────────────────────────────────────────
 ;;; Construction and cell operations
