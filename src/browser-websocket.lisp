@@ -146,9 +146,24 @@
   (unless (hunchensocket:clients resource)
     (stop-ws-keepalive)))
 
+(defun parse-browser-message (message)
+  "Parse a websocket MESSAGE from the browser into a hash-table, or NIL when it
+is not a JSON object. A single string may be as long as the whole message:
+jzon's default 1 MiB string limit silently dropped saves with large outputs
+and uploads of files over ~768 KB."
+  (handler-case
+      (let ((json (com.inuoe.jzon:parse
+                   message
+                   :max-string-length (max 1 (min (1- array-dimension-limit)
+                                                  (length message))))))
+        (and (hash-table-p json) json))
+    (error (e)
+      (browser-log "WS message dropped (~:D chars): ~A" (length message) e)
+      nil)))
+
 (defmethod hunchensocket:text-message-received ((resource repl-resource) client message)
   "Handle incoming WebSocket messages."
-  (let ((json (ignore-errors (com.inuoe.jzon:parse message))))
+  (let ((json (parse-browser-message message)))
     (when json
       (let ((type (gethash "type" json)))
         (browser-log "WS message received: type=~S" type)
@@ -438,10 +453,11 @@
                  (kind (gethash "kind" json))
                  (source (gethash "source" json)))
              (when source
-               (bt:make-thread
+               ;; Queued, not a thread per message: cells must run in the
+               ;; order sent (Run all), one at a time on the Slynk connection.
+               (notebook-enqueue-run
                 (lambda ()
-                  (notebook-handle-run-cell client cell-id kind source))
-                :name "notebook-run-cell-handler"))))
+                  (notebook-handle-run-cell client cell-id kind source))))))
 
           ;; Notebook: start the ICL editor for a code cell
           ((string= type "edit-cell")
@@ -1358,6 +1374,37 @@ and lazily define cl-user::out so notebook cells can retrieve prior values with
     (backend-eval-internal
      (format nil "(setf (symbol-value (intern ~S (find-package :cl-user))) ~A)"
              (string-upcase symbol-name) lit))))
+
+;;; Cell runs go through one FIFO queue served by one worker thread. A thread
+;;; per run-cell message ran Run all's cells in whatever order the threads got
+;;; scheduled, and let a cell's setup and refresh calls overlap another cell's
+;;; evaluation on the Slynk connection, which could lose a reply.
+
+(defvar *notebook-run-lock* (bt:make-lock "notebook-run-queue"))
+(defvar *notebook-run-ready* (bt:make-condition-variable :name "notebook-run-ready"))
+(defvar *notebook-run-jobs* '() "Pending run jobs (thunks), oldest first.")
+(defvar *notebook-run-worker* nil "The thread that runs queued jobs, or NIL.")
+
+(defun %notebook-run-worker-loop ()
+  "Run queued jobs forever, oldest first, waiting while the queue is empty."
+  (loop
+    (let ((job (bt:with-lock-held (*notebook-run-lock*)
+                 (loop until *notebook-run-jobs*
+                       do (bt:condition-wait *notebook-run-ready* *notebook-run-lock*))
+                 (pop *notebook-run-jobs*))))
+      ;; One failing job must not stop the queue.
+      (handler-case (funcall job)
+        (error (e) (browser-log "notebook run job failed: ~A" e))))))
+
+(defun notebook-enqueue-run (thunk)
+  "Run THUNK after every run queued before it, on the notebook run worker."
+  (bt:with-lock-held (*notebook-run-lock*)
+    (setf *notebook-run-jobs* (append *notebook-run-jobs* (list thunk)))
+    (unless (and *notebook-run-worker* (bt:thread-alive-p *notebook-run-worker*))
+      (setf *notebook-run-worker*
+            (bt:make-thread #'%notebook-run-worker-loop :name "notebook-run-worker")))
+    (bt:condition-notify *notebook-run-ready*))
+  thunk)
 
 (defun notebook-handle-run-cell (client cell-id kind source)
   "Evaluate SOURCE as a cell and send a cell-result back to CLIENT."

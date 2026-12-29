@@ -31,6 +31,10 @@ class NbSaveTracker {
     this.cancel = opts.cancel || ((t) => clearTimeout(t));
     this.debounceMs = opts.debounceMs != null ? opts.debounceMs : 2000;
     this.maxBackoffMs = opts.maxBackoffMs || 60000;
+    // A save with no reply in this long counts as failed (and is retried), so a
+    // lost message can't leave the notebook "Saving…" forever.
+    this.replyTimeoutMs = opts.replyTimeoutMs || 30000;
+    this.replyTimer = null;
     this.dirty = false;
     this.editSeq = 0;          // bumps on every edit
     this.saveSeq = 0;          // last saveId handed out
@@ -60,12 +64,18 @@ class NbSaveTracker {
     if (this.inflight || !this.canSave()) return false;
     const id = ++this.saveSeq;
     this.inflight = { id, editSeq: this.editSeq };
+    this.replyTimer = this.schedule(() => {
+      this.replyTimer = null;
+      this.onError(id, 'No reply from ICL to the save');
+    }, this.replyTimeoutMs);
     this.onChange(this.state());
     this.send(id);
     return id;
   }
+  _clearReplyTimer() { if (this.replyTimer) { this.cancel(this.replyTimer); this.replyTimer = null; } }
   onSaved(id) {
     if (!this.inflight || this.inflight.id !== id) return;
+    this._clearReplyTimer();
     const savedSeq = this.inflight.editSeq;
     this.inflight = null;
     this.error = null;
@@ -76,13 +86,18 @@ class NbSaveTracker {
   }
   onError(id, message) {
     if (!this.inflight || this.inflight.id !== id) return;
+    this._clearReplyTimer();
     this.inflight = null;
     this.error = message || 'save failed';
     this.backoffMs = Math.min(this.maxBackoffMs, this.backoffMs ? this.backoffMs * 2 : 2000);
     this._arm(this.backoffMs);
     this.onChange(this.state());
   }
-  dispose() { if (this.timer) this.cancel(this.timer); this.timer = null; }
+  dispose() {
+    if (this.timer) this.cancel(this.timer);
+    this.timer = null;
+    this._clearReplyTimer();
+  }
 }
 
 // Messages a read-only preview (a notebook opened from a URL) must never send:
