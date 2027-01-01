@@ -167,7 +167,7 @@ Profile any expression with `,flame` and explore the results in an interactive [
 - **Persistent history** - Command history saved across sessions
 - **Tab completion** - Complete symbols, package-qualified names, and keywords
 - **Command system** - Built-in commands prefixed with comma (e.g., `,help`)
-- **Multiple Lisp support** - Works with SBCL, CCL, ECL, CLISP, ABCL, Clasp, and Roswell
+- **Multiple Lisp support** - Works with SBCL, CCL, ECL, CLISP, ABCL, Clasp, Miser, EGCL, and Roswell
 - **Error backtraces** - Automatic backtrace capture with `,bt` command to view stack traces
 - **Thread inspection** - List and inspect threads in the inferior Lisp
 - **Documentation lookup** - Quick access to function docs and apropos search
@@ -252,6 +252,8 @@ Specify a Lisp implementation:
 ```sh
 icl --lisp ccl
 icl --lisp ecl
+icl --lisp miser    # Miser
+icl --lisp egcl     # Evergreen Common Lisp
 icl --lisp roswell  # Use Roswell's managed environment
 ```
 
@@ -697,7 +699,7 @@ Use `,show-config` to see the actual paths on your system.
 
 | Variable | Description |
 |----------|-------------|
-| `*default-lisp*` | Lisp implementation to use (`:sbcl`, `:ccl`, `:ecl`, `:clisp`, `:abcl`, `:clasp`, `:roswell`) |
+| `*default-lisp*` | Lisp implementation to use (`:sbcl`, `:ccl`, `:ecl`, `:clisp`, `:abcl`, `:clasp`, `:miser`, `:egcl`, `:roswell`) |
 | `*prompt-string*` | Prompt format string (default: `"~A> "`) |
 | `*result-prefix*` | Prefix for results (default: `"=> "`) |
 | `*colors-enabled*` | Enable syntax coloring (default: `t`) |
@@ -806,8 +808,58 @@ ICL aims to support multiple Common Lisp implementations. SBCL is the primary de
 | ECL | Tested |
 | ABCL | Tested |
 | Roswell | Tested |
+| Miser | Tested (see below) |
+| EGCL | Tested (see below) |
 | Clasp | Untested |
 | CLISP | Experimental |
+
+### Cached images
+
+For implementations that can dump a world, ICL builds an image with Slynk
+already loaded the first time you use them, and starts from that image after
+that — a backend then comes up in a fraction of a second instead of loading
+Slynk on every start.
+
+| Implementation | Image | Started as |
+|---------------|-------|------------|
+| SBCL | `save-lisp-and-die` core | `sbcl --core <image> <port>` |
+| EGCL | `save-lisp-and-die` core | `egcl --image <image> -- <port>` |
+| Miser | `save-the-world` world | `miser <image> <port>` |
+
+Images live in `~/.cache/icl/` (or `$XDG_CACHE_HOME/icl/`), named for the ICL
+version, the implementation version and a hash of your init file (`~/.sbclrc`,
+`~/.egclrc`), so any of those changing builds a fresh one. Your init file is
+loaded into the image, so a session started from it has the same setup an
+ordinary one would. Pass `--no-cache` to skip images entirely and load Slynk on
+every start.
+
+### Miser
+
+[Miser](https://github.com/coalton-lang/miser) works as a backend. It is
+multithreaded and ships ASDF, so it starts the same way the conventional
+implementations do, and from a cached image after the first run. Evaluation,
+completion, documentation, `,describe`, `,trace`, `,threads`, `,slots`,
+`,callers`/`,callees`, `,disassemble` and the browser interface all work. The
+limits:
+
+- No interactive debugger (ICL drives SBCL's).
+- No statistical profiler or flame graphs — `,profile` and `,flame` say so
+  rather than failing.
+- No `,references`: Miser records who calls a function, not who reads a
+  variable.
+
+### EGCL (Evergreen Common Lisp)
+
+[EGCL](https://github.com/atgreen/evergreen) works as a backend, with the
+limits its own documentation describes for an experimental implementation:
+
+- No interactive debugger (ICL drives SBCL's).
+- No statistical profiler or flame graphs — `,profile` and `,flame` say so
+  rather than failing.
+- No MOP, so the class browser shows no slots or class relationships.
+
+EGCL's Slynk connection is single-threaded, so ICL does not redirect worker
+thread input for it, and one evaluation runs at a time.
 
 ## Architecture
 

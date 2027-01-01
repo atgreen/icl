@@ -47,12 +47,12 @@
    :description "Don't print startup banner"))
 
 (defun make-no-cache-option ()
-  "Create --no-cache option to disable cached SBCL image."
+  "Create --no-cache option to disable cached backend images."
   (clingon:make-option
    :flag
    :long-name "no-cache"
    :key :no-cache
-   :description "Don't create or use cached SBCL image"))
+   :description "Don't create or use a cached backend image (SBCL, EGCL, Miser)"))
 
 (defun make-lisp-option ()
   "Create --lisp option to specify the Lisp implementation."
@@ -60,7 +60,7 @@
    :string
    :long-name "lisp"
    :key :lisp
-   :description "Lisp implementation (roswell, sbcl, ccl, ecl, clisp, abcl, clasp). Pass arguments after -- (e.g. icl --lisp sbcl -- --dynamic-space-size 8192)"))
+   :description "Lisp implementation (roswell, sbcl, ccl, ecl, clisp, abcl, clasp, miser, egcl). Pass arguments after -- (e.g. icl --lisp sbcl -- --dynamic-space-size 8192)"))
 
 (defun make-connect-option ()
   "Create --connect option to connect to an existing Slynk server."

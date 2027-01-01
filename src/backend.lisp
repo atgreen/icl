@@ -27,6 +27,8 @@
     (:clisp :program "clisp" :args nil :eval-arg "-x")
     (:abcl :program "abcl" :args nil :eval-arg "--eval")
     (:clasp :program "clasp" :args nil :eval-arg "--eval")
+    (:egcl :program "egcl" :args nil :eval-arg "--eval")
+    (:miser :program "miser" :args nil :eval-arg "--eval")
     (:roswell :program "ros" :args ("run" "--") :eval-arg "--eval"))
   "Known Lisp implementations and how to invoke them.")
 
@@ -34,8 +36,10 @@
   "Default Lisp implementation to use.")
 
 (defvar *lisp-implementation-order*
-  '(:roswell :sbcl :ccl :ecl :clisp :abcl :clasp)
-  "Order in which to try Lisp implementations when auto-detecting.")
+  '(:roswell :sbcl :ccl :ecl :clisp :abcl :clasp :miser :egcl)
+  "Order in which to try Lisp implementations when auto-detecting.
+   Miser and EGCL are last: they are young implementations, so having one
+   installed should not divert a session away from a conventional one.")
 
 (defvar *current-lisp* nil
   "Currently running Lisp implementation.")
@@ -182,6 +186,14 @@
 (defvar *use-embedded-slynk* nil
   "If T, use embedded Slynk server. If NIL, try to find system Slynk.")
 
+(defun find-bundled-slynk-directory ()
+  "The directory holding Slynk's sources, or NIL.
+   Unlike FIND-SLYNK-ASD this does not insist on a slynk.asd beside them: it is
+   for backends loaded by LOAD rather than by ASDF (see *EGCL-SLYNK-FILES*)."
+  (let ((loader (find-slynk-loader)))
+    (when loader
+      (uiop:pathname-directory-pathname loader))))
+
 (defun find-slynk-asd ()
   "Find the slynk.asd file (ASDF system definition).
    Returns the directory containing slynk.asd, or NIL."
@@ -193,11 +205,67 @@
           (return-from find-slynk-asd (uiop:pathname-directory-pathname asd))))))
   nil)
 
-(defun generate-slynk-init (port)
-  "Generate Lisp code to load and start Slynk on PORT."
-  (if *use-embedded-slynk*
-      ;; Use our embedded minimal Slynk
-      (generate-embedded-slynk-init port)
+(defun generate-egcl-slynk-load-code (slynk-dir)
+  "Generate Lisp code that loads Slynk under EGCL from SLYNK-DIR.
+   Shared by the uncached bootstrap and the cached-image build; see
+   *EGCL-SLYNK-FILES* for why this is LOAD and not ASDF.  Output is discarded
+   because two of the files announce themselves on *standard-output*, which is
+   the stream ICL streams back to the user."
+  (format nil "  (let ((*load-verbose* nil)
+        (*load-print* nil)
+        (*standard-output* (make-broadcast-stream)))
+    (dolist (f '(~{~S~^ ~}))
+      (load (format nil \"~A~~A.lisp\" f))))"
+          *egcl-slynk-files*
+          (uiop:unix-namestring slynk-dir)))
+
+(defun generate-egcl-slynk-serve-code (port-form)
+  "Generate Lisp code that starts Slynk under EGCL, serving on PORT-FORM.
+   PORT-FORM is source text evaluating to the port, so a caller can pass either
+   a literal (the bootstrap, which knows the port) or a variable name (the
+   cached image, which reads it from argv)."
+  (format nil "  (funcall (find-symbol \"INIT\" (find-package \"SLYNK\")))
+  ;; Discard Slynk's own logging, as the SBCL path does.  Set after INIT
+  ;; because Slynk's after-init hook only fills *LOG-OUTPUT* in when it is NIL.
+  (let ((log (find-symbol \"*LOG-OUTPUT*\" (find-package \"SLYNK\"))))
+    (when log (setf (symbol-value log) (make-broadcast-stream))))
+  ;; Slynk rescans every package for macro indentation information before
+  ;; replying, whenever the set of packages has changed.  A multithreaded
+  ;; connection does that on a thread of its own, but EGCL's connection is
+  ;; single-threaded, so the scan happens inline and delays the first reply by
+  ;; around four seconds — measured against 0.9s with it off.  ICL has its own
+  ;; indenter (src/indent.lisp) and never reads these updates.
+  (let ((indent (find-symbol \"*CONFIGURE-EMACS-INDENTATION*\" (find-package \"SLYNK\"))))
+    (when indent (setf (symbol-value indent) nil)))
+  (funcall (find-symbol \"CREATE-SERVER\" (find-package \"SLYNK\"))
+           :port ~A :dont-close t)"
+          port-form))
+
+(defun generate-egcl-slynk-init (port)
+  "Generate Lisp code to load Slynk under EGCL and serve it on PORT."
+  (let ((slynk-dir (find-bundled-slynk-directory)))
+    (unless slynk-dir
+      (error "Cannot find Slynk sources for EGCL."))
+    (when *verbose*
+      (format t "~&; Slynk directory: ~A~%" slynk-dir))
+    (format nil "(progn
+~A
+~A
+  ;; Under EGCL's single-threaded style CREATE-SERVER runs the accept loop and
+  ;; never returns; this keeps the process alive should that ever change.
+  (loop (sleep 60)))"
+            (generate-egcl-slynk-load-code slynk-dir)
+            (generate-egcl-slynk-serve-code (princ-to-string port)))))
+
+(defun generate-slynk-init (impl port)
+  "Generate Lisp code to load and start Slynk on PORT in a fresh IMPL process."
+  (cond
+    (*use-embedded-slynk*
+     ;; Use our embedded minimal Slynk
+     (generate-embedded-slynk-init port))
+    ((eq impl :egcl)
+     (generate-egcl-slynk-init port))
+    (t
       ;; Try to find system Slynk
       (let ((slynk-dir (find-slynk-asd))
             (asdf-file (find-bundled-asdf)))
@@ -263,7 +331,7 @@
                     (uiop:unix-namestring slynk-dir)
                     port)
             ;; Slynk not found - error
-            (error "Cannot find Slynk. This should not happen with embedded Slynk.")))))
+            (error "Cannot find Slynk. This should not happen with embedded Slynk."))))))
 
 ;;; ─────────────────────────────────────────────────────────────────────────────
 ;;; Process Management
@@ -352,7 +420,8 @@
     (setf *output-reader-thread* nil)))
 
 (defvar *use-image-cache* t
-  "If T, use cached SBCL images for faster startup. Set to NIL to disable.")
+  "If T, start backends from a cached image when the implementation can dump
+   one (see IMAGE-CACHE-SUPPORTED-P). Set to NIL to always load Slynk on start.")
 
 (defun start-inferior-lisp (&key (lisp *default-lisp*) (port nil) (extra-args nil))
   "Start an inferior Lisp process with Slynk.
@@ -369,42 +438,51 @@
     (when *verbose*
       (format t "~&; Slynk port: ~D~%" actual-port))
 
-    ;; For SBCL, try to use cached image for faster startup
-    (when (and (eq lisp :sbcl) *use-image-cache*)
-      (let ((cached-image (ensure-cached-sbcl-image)))
-        (when cached-image
-          (return-from start-inferior-lisp
-            (start-inferior-sbcl-with-cache actual-port cached-image extra-args)))))
+    ;; A fresh inferior has none of ICL's injected code in it
+    (setf *icl-runtime-injected* nil
+          *cl-arrow-injected* nil
+          *sql-adaptors-injected* nil)
 
-    ;; Fallback: start normally (for non-SBCL or when caching fails)
+    ;; Implementations that can dump a world start from a cached image instead
+    ;; of loading Slynk on every start
+    (let ((program (find-lisp-program lisp)))
+      (when (and *use-image-cache* program (program-exists-p program))
+        (let ((cached-image (ensure-cached-image lisp program)))
+          (when cached-image
+            (return-from start-inferior-lisp
+              (start-inferior-with-cached-image lisp actual-port cached-image
+                                                extra-args))))))
+
+    ;; Fallback: start normally (when the implementation has no image cache,
+    ;; or building one failed)
     (start-inferior-lisp-uncached lisp actual-port extra-args)))
 
-(defun start-inferior-sbcl-with-cache (port cached-image &optional extra-args)
-  "Start SBCL using the cached Slynk image for fast startup.
-   EXTRA-ARGS are passed to SBCL before --core so runtime options like
-   --dynamic-space-size take effect."
-  (when *verbose*
-    (format t "~&; Using cached image: ~A~%" cached-image)
-    (when extra-args
-      (format t "~&; Extra SBCL args: ~{~A~^ ~}~%" extra-args)))
+(defun start-inferior-with-cached-image (lisp port cached-image &optional extra-args)
+  "Start LISP from its cached Slynk image for fast startup.
+   The command line comes from CACHED-IMAGE-ARGS, which also decides where
+   EXTRA-ARGS land so that runtime options take effect."
+  (let ((program (find-lisp-program lisp))
+        (args (cached-image-args lisp cached-image port extra-args)))
+    (when *verbose*
+      (format t "~&; Using cached image: ~A~%" cached-image)
+      (format t "~&; Command: ~A ~{~A~^ ~}~%" program args))
 
-  ;; Start SBCL with the cached core
-  #+sbcl
-  (setf *inferior-process*
-        (sb-ext:run-program "sbcl"
-                            (append (list "--noinform")
-                                    extra-args
-                                    (list "--core" (namestring cached-image)
-                                          (princ-to-string port)))
-                            :search t
-                            :wait nil
-                            :input :stream
-                            :output :stream
-                            :error :output))
-  #-sbcl
-  (error "Cached image startup only supported when running under SBCL")
+    ;; Start the implementation with the cached image
+    #+sbcl
+    (setf *inferior-process*
+          (sb-ext:run-program program args
+                              :search t
+                              :wait nil
+                              :input :stream
+                              :output :stream
+                              :error :output))
+    #-sbcl
+    (error "Cached image startup only supported when running under SBCL"))
 
-  (setf *current-lisp* :sbcl)
+  (setf *current-lisp* lisp)
+  ;; The uncached path decides this too; a cached start must not leave the
+  ;; default (T) in place for a backend whose debugger ICL cannot drive.
+  (setf *interactive-debugger-enabled* (eq lisp :sbcl))
 
   ;; Verbose: check if process started
   (when *verbose*
@@ -415,7 +493,7 @@
   ;; Wait for Slynk to start - should be much faster with cached image
   (let ((ticks 0)
         (max-ticks 100)  ; 10 seconds max (faster with cache)
-        (message "Starting SBCL...")
+        (message (format nil "Starting ~A..." lisp))
         #+sbcl (proc-output (sb-ext:process-output *inferior-process*)))
     (loop
       (show-spinner message)
@@ -463,7 +541,7 @@
     (unless (program-exists-p program)
       (error "Cannot find ~A in PATH" program))
     ;; Build the Slynk initialization code
-    (let* ((init-code (generate-slynk-init port))
+    (let* ((init-code (generate-slynk-init lisp port))
            (eval-arg (get-lisp-eval-arg lisp))
            (args (append (get-lisp-args lisp)
                          extra-args
@@ -574,13 +652,21 @@
       (error "Cannot connect to Slynk backend")))
   ;; Inject ICL runtime on first use
   (unless *icl-runtime-injected*
-    (inject-icl-runtime)
+    (if *verbose*
+        (let ((start (get-internal-real-time)))
+          (inject-icl-runtime)
+          (format t "~&; Runtime injection: ~,2Fs~%"
+                  (/ (- (get-internal-real-time) start)
+                     internal-time-units-per-second)))
+        (inject-icl-runtime))
     ;; Route worker-thread *standard-input* through the :read-string protocol
     ;; so READ-LINE at the REPL reads user input (issue #42). Not for external
     ;; servers (other clients like SLY share their worker bindings and don't
-    ;; handle :read-string), and not for CCL, where rebinding worker IO
-    ;; streams causes hangs (see generate-slynk-init).
-    (unless (or *external-slynk-connection* (eq *current-lisp* :ccl))
+    ;; handle :read-string), not for CCL, where rebinding worker IO streams
+    ;; causes hangs (see generate-slynk-init), and not for EGCL, whose Slynk
+    ;; connection is single-threaded and so has no worker threads to bind.
+    (unless (or *external-slynk-connection*
+                (member *current-lisp* '(:ccl :egcl)))
       (configure-backend-input-redirection))
     (setf *icl-runtime-injected* t)))
 
@@ -590,9 +676,8 @@
   (when *external-slynk-connection*
     (error "Cannot restart an external Slynk backend"))
   (ignore-errors (stop-inferior-lisp))
-  (setf *icl-runtime-injected* nil       ; re-inject runtime into the fresh image
-        *cl-arrow-injected* nil          ; and re-inject cl-arrow lazily on next use
-        *sql-adaptors-injected* nil)     ; and re-inject the ICL-SQL protocol lazily
+  ;; START-INFERIOR-LISP clears the injection flags, so the fresh image gets the
+  ;; ICL runtime, cl-arrow and the ICL-SQL protocol again.
   (ensure-backend)
   t)
 

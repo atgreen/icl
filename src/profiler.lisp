@@ -22,6 +22,10 @@ SAMPLE-INTERVAL is the sampling interval in seconds (default 0.001).
 MAX-SAMPLES is the maximum number of samples to collect (default 1000000)."
   (unless *slynk-connected-p*
     (error "Not connected to backend"))
+  ;; The code below is sb-sprof all the way down, including its internals, so
+  ;; there is nothing to degrade to on another implementation.
+  (unless (backend-sbcl-p)
+    (error "~A" (sbcl-only-feature-message "Flame graph profiling")))
   ;; First, ensure sb-sprof is loaded in the backend
   (backend-eval-internal "(require 'sb-sprof)")
   ;; Now send profiling code - sb-sprof package exists so symbols can be read

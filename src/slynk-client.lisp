@@ -102,6 +102,10 @@ the inferior Lisp.  Reset by RESTART-BACKEND for a fresh image.")
          (:use #:cl)
          (:export #:+version+
                   #:usb8-array-to-base64-string
+                  #:*mop-package*
+                  #:mop-direct-slot-names
+                  #:mop-direct-superclasses
+                  #:mop-direct-subclasses
                   #:*eval-generation*
                   #:setup-eval-generation-hook
                   #:visualize)))
@@ -110,10 +114,21 @@ the inferior Lisp.  Reset by RESTART-BACKEND for a fresh image.")
      (cl:let ((pkg (cl:find-package :icl-runtime)))
        (cl:export (cl:list (cl:intern \"+VERSION+\" pkg)
                            (cl:intern \"USB8-ARRAY-TO-BASE64-STRING\" pkg)
+                           (cl:intern \"*MOP-PACKAGE*\" pkg)
+                           (cl:intern \"MOP-DIRECT-SLOT-NAMES\" pkg)
+                           (cl:intern \"MOP-DIRECT-SUPERCLASSES\" pkg)
+                           (cl:intern \"MOP-DIRECT-SUBCLASSES\" pkg)
                            (cl:intern \"*EVAL-GENERATION*\" pkg)
                            (cl:intern \"SETUP-EVAL-GENERATION-HOOK\" pkg)
                            (cl:intern \"VISUALIZE\" pkg))
                   pkg))
+     ;; Make sure the REPL history variables are bound.  ICL's eval wrapper
+     ;; shifts them ((cl:setf cl:*** cl:** ...)), which READS them, and not
+     ;; every implementation pre-binds them: EGCL does not, so the first
+     ;; evaluation would signal `unbound variable: **' inside Slynk — fatal
+     ;; there, because EGCL's Slynk connection is single-threaded.
+     (cl:dolist (s '(cl:* cl:** cl:*** cl:/ cl:// cl:/// cl:+ cl:++ cl:+++ cl:-))
+       (cl:unless (cl:boundp s) (cl:setf (cl:symbol-value s) cl:nil)))
      t)"
   "Phase 1: Create the ICL runtime package and ensure exports.")
 
@@ -152,6 +167,37 @@ the inferior Lisp.  Reset by RESTART-BACKEND for a fresh image.")
        (when (> pad 1)
          (setf (char out (- (length out) 2)) #\\=))
        out)))
+   ;; Portable MOP access.  ICL's inspector and class browser need direct slots,
+   ;; superclasses and subclasses, which the standard does not define: every
+   ;; implementation puts them in a package of its own, and some (EGCL) have no
+   ;; MOP at all.  Naming one of those packages in the code ICL sends would make
+   ;; the whole form unreadable everywhere else, so resolve it here, once.
+   (defvar *mop-package*
+     (or (find-package :closer-mop)
+         (find-package :sb-mop)
+         (find-package :clos)
+         (find-package :mop)
+         (find-package :ccl))
+     \"The package this implementation keeps its MOP in, or NIL if it has none.\")
+   (unless (fboundp 'mop-funcall)
+     (defun mop-funcall (name argument)
+       \"Call the MOP function NAME on ARGUMENT, or return NIL if unavailable.\"
+       (let ((fn (and *mop-package* (find-symbol name *mop-package*))))
+         (when (and fn (fboundp fn))
+           (ignore-errors (funcall fn argument))))))
+   (unless (fboundp 'mop-direct-slot-names)
+     (defun mop-direct-slot-names (class)
+       \"The names of CLASS's directly defined slots; NIL without a MOP.\"
+       (remove nil (mapcar (lambda (slot) (mop-funcall \"SLOT-DEFINITION-NAME\" slot))
+                           (mop-funcall \"CLASS-DIRECT-SLOTS\" class)))))
+   (unless (fboundp 'mop-direct-superclasses)
+     (defun mop-direct-superclasses (class)
+       \"CLASS's direct superclasses; NIL without a MOP.\"
+       (mop-funcall \"CLASS-DIRECT-SUPERCLASSES\" class)))
+   (unless (fboundp 'mop-direct-subclasses)
+     (defun mop-direct-subclasses (class)
+       \"CLASS's direct subclasses; NIL without a MOP.\"
+       (mop-funcall \"CLASS-DIRECT-SUBCLASSES\" class)))
    ;; Eval generation tracking - for REPL and editor interactions
    (defvar *eval-generation* 0)
    (defvar *eval-hook-installed* nil)
@@ -202,8 +248,31 @@ Return NIL to use default ICL visualization.\"))
        nil))"
   "Phase 2 template: Define ICL runtime functions. Use ~S for version.")
 
+(defun backend-runtime-version ()
+  "The version of the ICL runtime already present in the inferior, or NIL."
+  (ignore-errors
+    ;; Locals are CL-USER:: qualified: an unqualified symbol here would be read
+    ;; into ICL's own package, and a form naming ICL::PKG is unreadable in the
+    ;; inferior — the connection dies on an invalid protocol message.
+    (slynk-client:slime-eval
+     '(cl:let* ((cl-user::icl-runtime-pkg (cl:find-package :icl-runtime))
+                (cl-user::icl-runtime-sym
+                  (cl:and cl-user::icl-runtime-pkg
+                          (cl:find-symbol "+VERSION+" cl-user::icl-runtime-pkg))))
+        (cl:when (cl:and cl-user::icl-runtime-sym
+                         (cl:boundp cl-user::icl-runtime-sym))
+          (cl:symbol-value cl-user::icl-runtime-sym)))
+     *slynk-connection*)))
+
 (defun inject-icl-runtime ()
-  "Inject the ICL runtime package into the connected inferior Lisp."
+  "Inject the ICL runtime package into the connected inferior Lisp.
+   Skipped when the inferior already carries this exact version — a cached
+   image has the runtime baked in, and loading it again is not free: the
+   phase-2 LOAD costs over four seconds on EGCL, against a few hundredths on
+   SBCL."
+  (when (and *slynk-connected-p*
+             (equal (backend-runtime-version) +version+))
+    (return-from inject-icl-runtime t))
   (when *slynk-connected-p*
     (handler-case
         (let ((phase2-code (format nil *icl-runtime-phase2-template* +version+)))
@@ -333,6 +402,34 @@ Respects *viz-package-exclusions* for filtering packages by regex."
     (setf *slynk-connection* nil)
     (setf *slynk-connected-p* nil)
     (format t "~&; Disconnected from Slynk~%")))
+
+;;; ─────────────────────────────────────────────────────────────────────────────
+;;; Backend Capabilities
+;;; ─────────────────────────────────────────────────────────────────────────────
+;;;
+;;; Features that send implementation-specific code to the inferior ask these
+;;; rather than consulting *current-lisp*, which is NIL when ICL connected to an
+;;; external Slynk server (icl --connect) instead of starting the inferior.
+
+(defun backend-implementation-type ()
+  "(LISP-IMPLEMENTATION-TYPE) of the inferior Lisp, or NIL if it can't be asked."
+  (and *slynk-connected-p*
+       (ignore-errors
+         (slynk-client:slime-eval '(cl:lisp-implementation-type)
+                                  *slynk-connection*))))
+
+(defun backend-sbcl-p ()
+  "True when the inferior Lisp is SBCL."
+  (and *slynk-connected-p*
+       (ignore-errors
+         (slynk-client:slime-eval '(cl:and (cl:find :sbcl cl:*features*) cl:t)
+                                  *slynk-connection*))
+       t))
+
+(defun sbcl-only-feature-message (feature)
+  "A message explaining that FEATURE needs an SBCL inferior, naming this one."
+  (format nil "~A is only available on an SBCL backend~@[ (this one is ~A)~]."
+          feature (backend-implementation-type)))
 
 ;;; ─────────────────────────────────────────────────────────────────────────────
 ;;; High-level Operations
@@ -901,13 +998,35 @@ semantics). Does not print to the local REPL."
          (:error (error "~A" (second result)))
          (otherwise (error "Unexpected slynk response: ~A" result)))))))
 
-(defun slynk-complete-simple (prefix &key (package "CL-USER"))
+(defun slynk-complete-simple (prefix &key (package "CL-USER") callable-only)
   "Get simple completions for PREFIX.
-   Returns list of completion strings."
+   Returns list of completion strings.  When CALLABLE-ONLY is true, discard
+   candidates without a function binding in PACKAGE."
   (unless *slynk-connected-p*
     (error "Not connected to backend server"))
   (let ((result (slynk-client:slime-eval
-                 `(cl:funcall (cl:read-from-string "slynk:simple-completions") ,prefix ,package)
+                 (if callable-only
+                     `(cl:let* ((cl-user::result
+                                  (cl:funcall
+                                   (cl:find-symbol "SIMPLE-COMPLETIONS" "SLYNK")
+                                   ,prefix ,package))
+                                (cl-user::target-package (cl:find-package ,package))
+                                (cl-user::callable
+                                  (cl:remove-if-not
+                                   (cl:lambda (cl-user::candidate)
+                                     (cl:multiple-value-bind
+                                           (cl-user::symbol cl-user::status)
+                                         (cl:find-symbol
+                                          (cl:string-upcase cl-user::candidate)
+                                          cl-user::target-package)
+                                       (cl:declare (cl:ignore cl-user::status))
+                                       (cl:and cl-user::symbol
+                                               (cl:fboundp cl-user::symbol))))
+                                   (cl:first cl-user::result))))
+                        (cl:list cl-user::callable cl:nil))
+                     `(cl:funcall
+                       (cl:find-symbol "SIMPLE-COMPLETIONS" "SLYNK")
+                       ,prefix ,package))
                  *slynk-connection*)))
     ;; Result is (completions common-prefix)
     (if (listp result)
@@ -982,29 +1101,39 @@ semantics). Does not print to the local REPL."
    `(cl:funcall (cl:read-from-string "slynk:slynk-macroexpand-all") ,form)
    *slynk-connection*))
 
-(defun slynk-who-references (name)
-  "Find all code that references variable NAME."
+(defun slynk-xref-call (function-name name)
+  "Call the Slynk backend xref FUNCTION-NAME on NAME.
+   A backend that lacks the query answers :NOT-IMPLEMENTED rather than a list
+   (Miser has no WHO-REFERENCES, for one); that becomes an error the xref
+   commands report, instead of a type error from treating it as a list.
+   NAME is a string designator."
   (unless *slynk-connected-p*
     (error "Not connected to backend server"))
-  (slynk-client:slime-eval
-   `(cl:funcall (cl:read-from-string "slynk-backend:who-references") ',name)
-   *slynk-connection*))
+  ;; NAME goes over as text and is read in the REPL's package on the backend.
+  ;; Sending the symbol itself would not do: ICL cannot intern it in a package
+  ;; that exists only remotely, and an uninterned one names no function.
+  (let ((result (slynk-client:slime-eval
+                 `(cl:funcall (cl:read-from-string ,function-name)
+                              (cl:let ((cl:*package*
+                                         (cl:or (cl:find-package ,*icl-package-name*)
+                                                cl:*package*)))
+                                (cl:read-from-string ,(string name))))
+                 *slynk-connection*)))
+    (if (listp result)
+        result
+        (error "This backend does not support that cross-reference query"))))
+
+(defun slynk-who-references (name)
+  "Find all code that references variable NAME."
+  (slynk-xref-call "slynk-backend:who-references" name))
 
 (defun slynk-list-callers (name)
   "List functions that call NAME."
-  (unless *slynk-connected-p*
-    (error "Not connected to backend server"))
-  (slynk-client:slime-eval
-   `(cl:funcall (cl:read-from-string "slynk-backend:list-callers") ',name)
-   *slynk-connection*))
+  (slynk-xref-call "slynk-backend:list-callers" name))
 
 (defun slynk-list-callees (name)
   "List functions called by NAME."
-  (unless *slynk-connected-p*
-    (error "Not connected to backend server"))
-  (slynk-client:slime-eval
-   `(cl:funcall (cl:read-from-string "slynk-backend:list-callees") ',name)
-   *slynk-connection*))
+  (slynk-xref-call "slynk-backend:list-callees" name))
 
 (defun slynk-list-packages ()
   "Get list of all packages."

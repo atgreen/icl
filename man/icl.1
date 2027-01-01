@@ -13,7 +13,7 @@ a modern command-line experience with readline-style editing, persistent
 history, tab completion, syntax highlighting, and an extensible command system.
 .PP
 ICL can use multiple Lisp implementations as backends including SBCL, CCL,
-ECL, CLISP, ABCL, and Clasp. It communicates with the backend via the
+ECL, CLISP, ABCL, Clasp, Miser, and EGCL. It communicates with the backend via the
 Slynk protocol.
 .SH OPTIONS
 .TP
@@ -53,7 +53,7 @@ Show verbose startup information including backend connection details.
 .TP
 .BR \-\-lisp =\fIIMPL\fR
 Select Lisp implementation to use as backend. Supported values:
-.BR sbcl ", " ccl ", " ecl ", " clisp ", " abcl ", " clasp ", " roswell .
+.BR sbcl ", " ccl ", " ecl ", " clisp ", " abcl ", " clasp ", " miser ", " egcl ", " roswell .
 Default is sbcl if available.
 .TP
 .BR \-\-connect =\fIHOST:PORT\fR
@@ -68,7 +68,7 @@ server at the specified address. Used for AI assistant integration.
 Don't print the startup banner.
 .TP
 .BR \-\-no\-cache
-Don't create or use cached SBCL image. Forces a fresh backend start.
+Don't create or use a cached backend image (SBCL, EGCL, Miser). Forces a fresh backend start.
 .TP
 .BR \-\-no\-config
 Don't load the user configuration file (~/.iclrc).

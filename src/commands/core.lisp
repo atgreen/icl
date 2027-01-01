@@ -384,31 +384,69 @@ Example: ,inspect-static *package*"
 Example: ,slots (find-class 'standard-class)
 Example: ,slots *package*"
   (handler-case
-      (let ((value (first (backend-eval-internal expr-string))))
-        (if (typep value 'standard-object)
-            (show-object-slots value)
-            (format *error-output* "~&Not a standard-object: ~S~%" value)))
+      (destructuring-bind (status name &optional slots)
+          (backend-object-slots expr-string)
+        (ecase status
+          (:error
+           (format *error-output* "~&Error: ~A~%" name))
+          (:not-standard-object
+           (format *error-output* "~&Not a standard-object: ~A~%" name))
+          (:ok
+           (format t "~&~A~%" name)
+           (format t "~&--------------------~%")
+           (cond ((eq slots :no-mop)
+                  (format t "  (slot introspection not available)~%"))
+                 ((null slots)
+                  (format t "  (no slots)~%"))
+                 (t
+                  (loop for (slot-name value) in slots
+                        do (format t "  ~A: ~A~%" slot-name value)))))))
     (error (e)
       (format *error-output* "~&Error: ~A~%" e))))
 
-(defun show-object-slots (object)
-  "Display all slots of OBJECT."
-  (let* ((class (class-of object))
-         (slots #+sbcl (funcall (find-symbol "CLASS-SLOTS" :sb-mop) class)
-                #-sbcl nil))
-    (format t "~&~A~%" (class-name class))
-    (format t "~&--------------------~%")
-    (if slots
-        (dolist (slot slots)
-          (let ((name #+sbcl (funcall (find-symbol "SLOT-DEFINITION-NAME" :sb-mop) slot)
-                      #-sbcl nil))
-            (when name
-              (format t "  ~A: ~S~%"
-                      (string-downcase (symbol-name name))
-                      (if (slot-boundp object name)
-                          (slot-value object name)
-                          '#:unbound)))))
-        (format t "  (slot introspection not available)~%"))))
+(defun backend-object-slots (expr-string)
+  "Evaluate EXPR-STRING in the backend and describe the resulting object's slots.
+   Returns (:ok CLASS-NAME SLOTS), where SLOTS is a list of (NAME PRINTED-VALUE)
+   or :NO-MOP; (:not-standard-object PRINTED-OBJECT); or (:error MESSAGE) when
+   evaluating EXPR-STRING signalled.
+
+   The whole job runs in the backend: the object lives there, and all that
+   crosses the wire is its printed form, so nothing about it can be asked in
+   ICL's own image.  Slots come from SLYNK-MOP, which names each backend's MOP
+   under one package."
+  (ensure-backend)
+  (slynk-client:slime-eval
+   `(cl:eval
+     (cl:let ((cl:*package* (cl:or (cl:find-package ,*icl-package-name*)
+                                   cl:*package*)))
+       (cl:read-from-string
+        ;; Errors are caught in the backend and returned as data.  Left to
+        ;; propagate, one would drop the connection into Slynk's debugger, which
+        ;; a raw SLIME-EVAL never answers, and the session would hang.
+        ,(format nil "(cl:handler-case
+(cl:let ((icl-slots-object (cl:progn ~A)))
+  (cl:if (cl:typep icl-slots-object 'cl:standard-object)
+      (cl:let ((class-slots (cl:find-symbol \"CLASS-SLOTS\" \"SLYNK-MOP\"))
+               (slot-name (cl:find-symbol \"SLOT-DEFINITION-NAME\" \"SLYNK-MOP\")))
+        (cl:list :ok
+                 (cl:prin1-to-string (cl:class-name (cl:class-of icl-slots-object)))
+                 (cl:if (cl:and class-slots (cl:fboundp class-slots)
+                                slot-name (cl:fboundp slot-name))
+                     (cl:mapcar
+                      (cl:lambda (slot)
+                        (cl:let ((name (cl:funcall slot-name slot)))
+                          (cl:list (cl:string-downcase (cl:symbol-name name))
+                                   (cl:if (cl:slot-boundp icl-slots-object name)
+                                       (cl:prin1-to-string
+                                        (cl:slot-value icl-slots-object name))
+                                       \"#<unbound>\"))))
+                      (cl:funcall class-slots (cl:class-of icl-slots-object)))
+                     :no-mop)))
+      (cl:list :not-standard-object (cl:prin1-to-string icl-slots-object))))
+  (cl:error (icl-slots-condition)
+    (cl:list :error (cl:princ-to-string icl-slots-condition))))"
+                 expr-string))))
+   *slynk-connection*))
 
 ;;; ─────────────────────────────────────────────────────────────────────────────
 ;;; Source Location
@@ -448,13 +486,18 @@ Example: ,source my-function"
 Returns the file content as a string, or NIL if not available."
   (when *slynk-connected-p*
     (handler-case
+        ;; The form travels as text and is read in the backend, where ICL's own
+        ;; package does not exist: variables written here as symbols would arrive
+        ;; as ICL::S and fail to read, which kills the connection.  Sending the
+        ;; source as a string leaves the backend to intern them itself.
         (slynk-client:slime-eval
-         `(cl:ignore-errors
-           (cl:with-open-file (s ,file-path :direction :input)
-             (cl:let* ((len (cl:file-length s))
-                       (str (cl:make-string len)))
-               (cl:read-sequence str s)
-               str)))
+         `(cl:eval
+           (cl:read-from-string
+            ,(format nil "(cl:ignore-errors
+  (cl:with-open-file (s ~S :direction :input)
+    (cl:let ((str (cl:make-string (cl:file-length s))))
+      (cl:subseq str 0 (cl:read-sequence str s)))))"
+                     (namestring file-path))))
          *slynk-connection*)
       (error () nil))))
 
@@ -959,26 +1002,28 @@ Example: ,profile (my-expensive-function)"
   "Profile FORM-STRING using the statistical profiler via Slynk."
   (unless *slynk-connected-p*
     (error "Not connected to Slynk server"))
-  ;; First, ensure sb-sprof is loaded
-  (slynk-client:slime-eval
-   '(cl:eval (cl:read-from-string "(require 'sb-sprof)"))
-   *slynk-connection*)
-  ;; Now run with profiling - package exists so we can reference it
-  ;; Use :threads :all to capture slynk worker threads
-  ;; Use small sample interval (1ms) for better coverage of fast operations
-  (let ((wrapper (format nil "
+  ;; The #-sbcl branch below can never speak for a non-SBCL backend: REQUIRE of
+  ;; sb-sprof errors there first (EGCL signals a file error, ECL "Don't know how
+  ;; to REQUIRE SB-SPROF"), so ask before sending any of it.
+  (if (not (backend-sbcl-p))
+      (sbcl-only-feature-message "The statistical profiler")
+      (progn
+        ;; First, ensure sb-sprof is loaded
+        (slynk-client:slime-eval
+         '(cl:eval (cl:read-from-string "(require 'sb-sprof)"))
+         *slynk-connection*)
+        ;; Now run with profiling - package exists so we can reference it
+        ;; Use :threads :all to capture slynk worker threads
+        ;; Use small sample interval (1ms) for better coverage of fast operations
+        (let ((wrapper (format nil "
 (progn
-  #+sbcl
-  (progn
-    (sb-sprof:with-profiling (:report :flat :loop nil :threads :all :sample-interval 0.001)
-      ~A)
-    (with-output-to-string (*standard-output*)
-      (sb-sprof:report :type :flat)))
-  #-sbcl
-  \"Profiling only available on SBCL\")" form-string)))
-    (slynk-client:slime-eval
-     `(cl:eval (cl:read-from-string ,wrapper))
-     *slynk-connection*)))
+  (sb-sprof:with-profiling (:report :flat :loop nil :threads :all :sample-interval 0.001)
+    ~A)
+  (with-output-to-string (*standard-output*)
+    (sb-sprof:report :type :flat)))" form-string)))
+          (slynk-client:slime-eval
+           `(cl:eval (cl:read-from-string ,wrapper))
+           *slynk-connection*)))))
 
 (define-command (profile-start ps) ()
   "Start the statistical profiler for ongoing profiling.
@@ -994,6 +1039,9 @@ Example: ,profile-start"
   "Start statistical profiler via Slynk."
   (unless *slynk-connected-p*
     (error "Not connected to Slynk server"))
+  (unless (backend-sbcl-p)
+    (return-from slynk-profile-start
+      (sbcl-only-feature-message "The statistical profiler")))
   (slynk-client:slime-eval
    `(cl:eval (cl:read-from-string
               "(progn (require 'sb-sprof) (funcall (find-symbol \"START-PROFILING\" \"SB-SPROF\") :threads :all :sample-interval 0.001) \"Profiler started\")"))
@@ -1012,6 +1060,9 @@ Example: ,profile-stop"
   "Stop statistical profiler and get report via Slynk."
   (unless *slynk-connected-p*
     (error "Not connected to Slynk server"))
+  (unless (backend-sbcl-p)
+    (return-from slynk-profile-stop
+      (sbcl-only-feature-message "The statistical profiler")))
   (slynk-client:slime-eval
    `(cl:eval (cl:read-from-string
               "(progn
@@ -1033,6 +1084,9 @@ Example: ,profile-reset"
   "Reset profiler via Slynk."
   (unless *slynk-connected-p*
     (error "Not connected to Slynk server"))
+  (unless (backend-sbcl-p)
+    (return-from slynk-profile-reset
+      (sbcl-only-feature-message "The statistical profiler")))
   (slynk-client:slime-eval
    `(cl:eval (cl:read-from-string
               "(progn (funcall (find-symbol \"RESET\" \"SB-SPROF\")) \"Profiler reset\")"))
@@ -1065,7 +1119,7 @@ MODE-DESCRIPTION is a human-readable description like \"CPU\" or \"wall-clock\".
                   (let ((url (format nil "http://127.0.0.1:~A/speedscope/index.html#profileURL=/profile-data/~A.json"
                                      *browser-port* profile-id)))
                     (format t "~&Opening flame graph: ~A~%" url)
-                    (ignore-errors (uiop:run-program (list "xdg-open" url)))))
+                    (open-url-in-browser url)))
               ;; No samples collected
               (format t "~&No profiling samples collected. The code may have executed too quickly.~%Try profiling longer-running code or increasing iterations.~%"))))
     (error (e)
@@ -1185,7 +1239,7 @@ Example: ,cover-report"
               (let ((url (format nil "http://127.0.0.1:~A/coverage/cover-index.html"
                                  *browser-port*)))
                 (format t "~&Opening coverage report: ~A~%" url)
-                (ignore-errors (uiop:run-program (list "xdg-open" url)))))))
+                (open-url-in-browser url)))))
     (error (e)
       (format *error-output* "~&Error generating coverage report: ~A~%" e))))
 
@@ -1362,12 +1416,19 @@ Examples:
                                                   for i from 0 below 100
                                                   collect (princ-to-string m)))))
                                    ;; Function - show disassembly
+                                   ;; FUNCTION-LAMBDA-EXPRESSION's third value is
+                                   ;; the portable way to a function's name: a
+                                   ;; reference to sb-impl::%fun-name would make
+                                   ;; this whole form unreadable on any backend
+                                   ;; without an SB-IMPL package.
                                    ((functionp obj)
                                     (let* ((name (or (ignore-errors
-                                                       (sb-impl::%fun-name obj))
+                                                       (nth-value 2 (function-lambda-expression obj)))
                                                      \"anonymous\"))
-                                           (disasm (with-output-to-string (*standard-output*)
-                                                     (disassemble obj))))
+                                           (disasm (or (ignore-errors
+                                                         (with-output-to-string (*standard-output*)
+                                                           (disassemble obj)))
+                                                       \"; disassembly unavailable\")))
                                       (list :function (princ-to-string name) disasm)))
                                    ;; SVG string detection
                                    ((and (stringp obj)

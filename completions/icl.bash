@@ -17,7 +17,7 @@ _icl_completions() {
     # Handle options that take values
     case "${prev}" in
         --lisp)
-            COMPREPLY=($(compgen -W "sbcl ccl ecl clisp abcl clasp roswell" -- "${cur}"))
+            COMPREPLY=($(compgen -W "sbcl ccl ecl clisp abcl clasp miser egcl roswell" -- "${cur}"))
             return
             ;;
         --load|-l)
