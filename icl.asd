@@ -46,7 +46,7 @@ when any of them changes."))
   :description "Interactive Common Lisp: An enhanced REPL"
   :author      "Anthony Green <green@moxielogic.com>"
   :license     "MIT"
-  :version     "1.26.0"
+  :version     "1.27.0"
   :depends-on (:clingon
                :version-string
                ;; Input/Terminal

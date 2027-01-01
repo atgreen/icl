@@ -143,7 +143,7 @@ salza2, ghcr.io/ocicl/salza2@sha256:0f9d930524b469e1442372a6e12b26742d9e6a1144e6
 select, ghcr.io/ocicl/select@sha256:b58266e2ee5932b50fc834e60a9e619aabc8fca527959a82a963213f230f18d7, select-20240503-19e599e/select.asd
 serapeum, ghcr.io/ocicl/serapeum@sha256:a1f77a009c5b50647187f3b36a38a19b0afb2638423d1858c1085460b5644ebc, serapeum-20261026-541acbc/serapeum.asd
 sha1, ghcr.io/ocicl/sha1@sha256:d332af205bf3b5db2bdf8ea6df9f5127627343ce19bc313d00cfa2d80a5fb404, sha1-20240503-be8b1b1/sha1.asd
-slynk, ghcr.io/ocicl/slynk@sha256:f2b1cab9d0d90ff8404c3886f12314c27b298bd2cd2f5ed365226d053e64a667, sly-20261028-7035062/slynk/slynk.asd
+slynk, git+https://github.com/atgreen/sly@67d11d818d93b2dd65b9cc601da8ec2329de412f#ref=67d11d818d93b2dd65b9cc601da8ec2329de412f, sly-67d11d8/slynk/slynk.asd
 smart-buffer, ghcr.io/ocicl/smart-buffer@sha256:b8d194f5881c415fd7f0099b88dfd9e2158405c2966de15c716b155a364bf0f7, smart-buffer-20240503-619759d/smart-buffer.asd
 smart-buffer-test, ghcr.io/ocicl/smart-buffer@sha256:b8d194f5881c415fd7f0099b88dfd9e2158405c2966de15c716b155a364bf0f7, smart-buffer-20240503-619759d/smart-buffer-test.asd
 special-functions, ghcr.io/ocicl/special-functions@sha256:6f809ff5041a7dcd6ed3351ef090c34affdbe11a7dbb0576d87ffd511e608708, special-functions-20240503-f3ca279/special-functions.asd

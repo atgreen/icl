@@ -222,7 +222,8 @@
 
 (defun extract-completion-prefix (line col)
   "Extract the word to complete from LINE ending at COL.
-   Returns (values prefix start-col type) where type is :symbol, :package, :qualified, :keyword, :path, :command, or :none."
+   Returns (values prefix start-col type) where type is :symbol, :function,
+   :package, :qualified, :keyword, :path, :command, or :none."
   (when (zerop col)
     (return-from extract-completion-prefix (values "" 0 :symbol)))
   ;; Check if we're inside a string
@@ -313,7 +314,6 @@
 (defun classify-prefix-with-context (prefix line start)
   "Classify PREFIX considering the LINE context.
    START is where PREFIX begins in LINE."
-  (declare (ignore start))
   ;; Check command context first
   (let ((context-type (command-context-type line)))
     (cond
@@ -321,6 +321,15 @@
       ((and context-type (not (and (plusp (length prefix))
                                    (char= (char prefix 0) #\,))))
        context-type)
+      ;; An unqualified symbol immediately after an opening parenthesis names
+      ;; an operator, so exclude symbols without a function binding.
+      ((and (eql :symbol (classify-prefix prefix))
+            (loop for index from (1- start) downto 0
+                  for char = (char line index)
+                  unless (member char '(#\Space #\Tab))
+                    return (char= char #\()
+                  finally (return nil)))
+       :function)
       ;; Otherwise use standard classification
       (t (classify-prefix prefix)))))
 
@@ -537,6 +546,7 @@
     (:system (complete-system-via-slynk prefix))
     (:ocicl-system (complete-ocicl-system prefix))
     (:symbol (complete-symbol-via-slynk prefix))
+    (:function (complete-symbol-via-slynk prefix :callable-only t))
     (:keyword (complete-keyword-via-slynk prefix))
     (:qualified (complete-qualified-via-slynk prefix))
     (:path (complete-path prefix))  ; Paths are always local
@@ -621,12 +631,13 @@
 ;;; Slynk-backed Completion
 ;;; ─────────────────────────────────────────────────────────────────────────────
 
-(defun complete-symbol-via-slynk (prefix)
+(defun complete-symbol-via-slynk (prefix &key callable-only)
   "Complete symbol PREFIX using Slynk backend.
    Also includes matching package names with ':' suffix."
   (handler-case
       (let ((symbol-results (slynk-complete-simple prefix
-                                                   :package *icl-package-name*))
+                                                   :package *icl-package-name*
+                                                   :callable-only callable-only))
             (package-results (complete-package-names-for-symbol prefix)))
         ;; Merge symbol and package completions, removing duplicates
         (sort (remove-duplicates

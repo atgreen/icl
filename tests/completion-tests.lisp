@@ -97,6 +97,20 @@
   (is (eql (icl::classify-prefix "defun") :symbol))
   (is (eql (icl::classify-prefix "my-function") :symbol)))
 
+(test extract-completion-prefix-recognizes-operator-position
+  "A symbol immediately after an opening parenthesis names an operator, while
+   an argument position still accepts variables, classes, and other symbols."
+  (multiple-value-bind (prefix start type)
+      (icl::extract-completion-prefix "(pri" 4)
+    (is (string= "pri" prefix))
+    (is (= 1 start))
+    (is (eql :function type)))
+  (multiple-value-bind (prefix start type)
+      (icl::extract-completion-prefix "(list pri" 9)
+    (is (string= "pri" prefix))
+    (is (= 6 start))
+    (is (eql :symbol type))))
+
 ;;; string-prefix-p tests
 
 (test string-prefix-p-match
@@ -150,6 +164,60 @@
 (test find-common-prefix-full-match
   "Test when all strings are identical"
   (is (string= (icl::find-common-prefix '("test" "test" "test")) "test")))
+
+(test slynk-simple-completion-resolves-exported-function-by-identity
+  "Completion must not read SLYNK:SIMPLE-COMPLETIONS from text.  EGCL restored
+   images can resolve that printed name to a symbol without its saved function
+   binding, while FIND-SYMBOL returns the package's actual exported symbol."
+  (let ((original-slime-eval
+          (symbol-function 'slynk-client:slime-eval))
+        (sent-form nil)
+        (icl::*slynk-connected-p* t)
+        (icl::*slynk-connection* :test-connection))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'slynk-client:slime-eval)
+                 (lambda (form connection)
+                   (setf sent-form form)
+                   (is (eq :test-connection connection))
+                   '(("print") "print")))
+           (is (equal '("print")
+                      (icl::slynk-complete-simple
+                       "pri" :package "COMMON-LISP-USER")))
+           (is (equal '(cl:funcall
+                        (cl:find-symbol "SIMPLE-COMPLETIONS" "SLYNK")
+                        "pri" "COMMON-LISP-USER")
+                      sent-form)))
+      (setf (symbol-function 'slynk-client:slime-eval)
+            original-slime-eval))))
+
+(test slynk-function-completion-filters-non-callable-symbols-remotely
+  "Operator completion asks the backend to retain only symbols with function
+   bindings, so condition names such as PRINT-NOT-READABLE are not offered."
+  (let ((original-slime-eval
+          (symbol-function 'slynk-client:slime-eval))
+        (sent-form nil)
+        (icl::*slynk-connected-p* t)
+        (icl::*slynk-connection* :test-connection))
+    (labels ((tree-contains-p (item tree)
+               (or (eql item tree)
+                   (and (consp tree)
+                        (or (tree-contains-p item (car tree))
+                            (tree-contains-p item (cdr tree)))))))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'slynk-client:slime-eval)
+                   (lambda (form connection)
+                     (declare (ignore connection))
+                     (setf sent-form form)
+                     '(("print") "print")))
+             (is (equal '("print")
+                        (icl::slynk-complete-simple
+                         "pri" :package "COMMON-LISP-USER"
+                         :callable-only t)))
+             (is-true (tree-contains-p 'cl:fboundp sent-form)))
+        (setf (symbol-function 'slynk-client:slime-eval)
+              original-slime-eval)))))
 
 ;;; completion-menu-visible-line-count tests
 ;;; The notebook cell sizes itself to the reported editor height plus these

@@ -76,6 +76,26 @@
 (defvar icl-/// nil "Third most recent list of values.")
 
 ;;; ─────────────────────────────────────────────────────────────────────────────
+;;; EGCL's Slynk load order
+;;; ─────────────────────────────────────────────────────────────────────────────
+
+(defvar *egcl-slynk-files*
+  '("slynk-match" "slynk-backend" "backend/egcl" "egcl-prelude"
+    "slynk-rpc" "slynk" "slynk-completion" "slynk-apropos"
+    "egcl-slynk-patch")
+  "Slynk source files to LOAD, in order, to bring Slynk up under EGCL.
+
+   EGCL is the one backend ICL cannot bootstrap through ASDF: slynk.asd has no
+   #+egcl component, so `asdf:load-system :slynk' would load Slynk without its
+   EGCL backend.  slynk-loader.lisp knows about EGCL but pulls in slynk-gray,
+   which EGCL's native (non-Gray) streams cannot support — egcl-prelude.lisp
+   stubs out the one Gray entry point Slynk actually calls instead.
+
+   Shared by the uncached bootstrap and the cached-image build so the two cannot
+   drift.  Both the backend and the two EGCL-specific files come from the sly
+   fork ICL vendors (see ocicl.csv).")
+
+;;; ─────────────────────────────────────────────────────────────────────────────
 ;;; Configuration
 ;;; ─────────────────────────────────────────────────────────────────────────────
 

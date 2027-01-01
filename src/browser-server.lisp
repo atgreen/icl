@@ -263,6 +263,30 @@
 ;;; Public API
 ;;; ─────────────────────────────────────────────────────────────────────────────
 
+(defun open-url-in-browser (url)
+  "Ask the desktop to open URL.  Returns true if the request was accepted.
+   A failure is reported rather than swallowed: with no window appearing and
+   no message, there is nothing to tell the user to open URL by hand."
+  (handler-case
+      (multiple-value-bind (out err code)
+          (uiop:run-program (list "xdg-open" url)
+                            :output nil :error-output :string
+                            :ignore-error-status t)
+        (declare (ignore out))
+        (or (eql code 0)
+            (progn
+              (format *error-output*
+                      "~&; Could not open a browser (xdg-open exited ~A~@[: ~A~]).~%; Open ~A yourself.~%"
+                      code
+                      (let ((text (string-trim '(#\Space #\Newline) (or err ""))))
+                        (and (plusp (length text)) text))
+                      url)
+              nil)))
+    (error (e)
+      (format *error-output*
+              "~&; Could not open a browser (~A).~%; Open ~A yourself.~%" e url)
+      nil)))
+
 (defun start-browser (&key (port :auto) (open-browser t))
   "Start the Dockview browser.
    Returns the URL."
@@ -314,7 +338,7 @@
 
   (let ((url (format nil "http://127.0.0.1:~A~A" port *browser-path*)))
     (when open-browser
-      (ignore-errors (uiop:run-program (list "xdg-open" url))))
+      (open-url-in-browser url))
     url))
 
 (defun stop-browser ()
