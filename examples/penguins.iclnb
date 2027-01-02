@@ -1,0 +1,157 @@
+(:iclnb 1 :title "Palmer Penguins" :backend-info nil
+ :next-id 18 :view :report :cells
+ ((:id 1 :kind :markdown :source
+   "# Palmer Penguins
+
+A port of the standard \"first look at a data set\" notebook. The data are body
+measurements of 344 penguins of three species, collected at Palmer Station,
+Antarctica by Dr. Kristen Gorman (Gorman, Williams & Fraser, 2014) and
+packaged as [palmerpenguins](https://github.com/allisonhorst/palmerpenguins)
+(CC0).
+
+The notebook loads a CSV, drops incomplete rows, draws scatter plots coloured
+by species, and summarises by group.
+
+> [!NOTE]
+> The data file is read by a path relative to where ICL was started. Launch
+> this notebook from the root of the ICL source tree:
+> ```
+> icl --notebook examples/penguins.iclnb
+> ```
+
+This notebook opens in the report view and runs itself. Hover over a result
+and click **Show code** to see the Lisp behind it, or click **Edit** in the
+toolbar for the full notebook.
+"
+   :exec-count nil :outputs nil)
+  (:id 2 :kind :code :source
+   ";; Two small helpers for summarising rows. Each row is a plist.
+
+;; GROUP-BY: an alist of (value . rows), groups in first-seen order.
+(defun group-by (rows key)
+  (let ((groups '()))
+    (dolist (row rows)
+      (let ((group (assoc (getf row key) groups :test #'equal)))
+        (if group
+            (push row (cdr group))
+            (push (list (getf row key) row) groups))))
+    (nreverse (mapcar (lambda (g) (cons (car g) (reverse (cdr g)))) groups))))
+
+;; MEAN of a column, ignoring missing values.
+(defun mean (rows key)
+  (let ((values (remove nil (mapcar (lambda (row) (getf row key)) rows))))
+    (and values (/ (reduce #'+ values) (float (length values))))))
+(values)   ; nothing to print
+"
+   :exec-count nil :outputs nil)
+  (:id 3 :kind :markdown :source
+   "## Load the data
+
+A list of plists renders as an interactive table: sort and filter from the
+column headers, or open the table's settings to pivot.
+"
+   :exec-count nil :outputs nil)
+  (:id 4 :kind :code :source
+   ";; Read the file into a list of plists, one per row, keyed by column name.
+;; This file writes NA where a measurement is missing; read those as NIL.
+(defparameter *penguins*
+  (icl-sql:read-csv-file \"examples/datasets/penguins.csv\" :missing '(\"NA\")))
+*penguins*
+"
+   :exec-count nil :outputs nil)
+  (:id 5 :kind :markdown :source
+   "## Missing values
+
+A few penguins were not fully measured. Count them, then keep the complete
+rows.
+"
+   :exec-count nil :outputs nil)
+  (:id 6 :kind :code :source
+   "(defparameter *complete*
+  (remove-if (lambda (row) (member nil row)) *penguins*))
+
+(format nil \"~D penguins, ~D with a missing value, ~D complete\"
+        (length *penguins*)
+        (- (length *penguins*) (length *complete*))
+        (length *complete*))
+"
+   :exec-count nil :outputs nil)
+  (:id 7 :kind :markdown :source
+   "## Flipper length against body mass
+
+Heavier penguins have longer flippers, and Gentoo penguins are a size class
+of their own.
+"
+   :exec-count nil :outputs nil)
+  (:id 8 :kind :code :source
+   "(icl-sql:quick-chart *complete*
+                     :x :flipper_length_mm :y :body_mass_g
+                     :color :species
+                     :title \"Flipper length and body mass\")
+"
+   :exec-count nil :outputs nil)
+  (:id 9 :kind :markdown :source
+   "## Bill length against bill depth
+
+Across all penguins, longer bills look shallower. Within each species the
+trend runs the other way: longer bills are deeper. A trend that reverses when
+the data are split into groups is known as Simpson's paradox.
+"
+   :exec-count nil :outputs nil)
+  (:id 10 :kind :code :source
+   "(icl-sql:quick-chart *complete*
+                     :x :bill_length_mm :y :bill_depth_mm
+                     :color :species
+                     :title \"Bill length and bill depth\")
+"
+   :exec-count nil :outputs nil)
+  (:id 11 :kind :markdown :source
+   "## Summary by species
+"
+   :exec-count nil :outputs nil)
+  (:id 12 :kind :code :source
+   "(defparameter *by-species*
+  (loop for (species . rows) in (group-by *complete* :species)
+        collect (list :species species
+                      :penguins (length rows)
+                      :mean_body_mass_g (round (mean rows :body_mass_g))
+                      :mean_flipper_mm (round (mean rows :flipper_length_mm))
+                      :mean_bill_mm (/ (round (* 10 (mean rows :bill_length_mm))) 10.0))))
+*by-species*
+"
+   :exec-count nil :outputs nil)
+  (:id 13 :kind :code :source
+   "(icl-sql:quick-chart *by-species*
+                     :x :species :y :mean_body_mass_g
+                     :width 320
+                     :title \"Mean body mass by species (g)\")
+"
+   :exec-count nil :outputs nil)
+  (:id 14 :kind :markdown :source
+   "## Body mass by species and sex
+
+Males are heavier than females in every species.
+"
+   :exec-count nil :outputs nil)
+  (:id 15 :kind :code :source
+   "(icl-sql:quick-chart (loop for (species . rows) in (group-by *complete* :species)
+                           append (loop for (sex . group) in (group-by rows :sex)
+                                        collect (list :species species :sex sex
+                                                      :mean_body_mass_g (round (mean group :body_mass_g)))))
+                     :x :species :y :mean_body_mass_g
+                     :color :sex :width 360
+                     :title \"Mean body mass by species and sex (g)\")
+"
+   :exec-count nil :outputs nil)
+  (:id 16 :kind :markdown :source
+   "## The same question in SQL
+
+A cell that starts with `,sql` runs a DuckDB query, here straight against the
+CSV file. This cell needs the [`duckdb`](https://duckdb.org/) command on your
+`PATH`; everything above works without it.
+"
+   :exec-count nil :outputs nil)
+  (:id 17 :kind :code :source
+   ",sql SELECT species, island, count(*) AS penguins, round(avg(body_mass_g)) AS mean_body_mass_g FROM read_csv('examples/datasets/penguins.csv', nullstr='NA') GROUP BY ALL ORDER BY species, penguins DESC
+"
+   :exec-count nil :outputs nil)))

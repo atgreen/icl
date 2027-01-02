@@ -121,9 +121,22 @@
                   (is (eql 7 (getf (first rows) :b)))))
       (ignore-errors (delete-file p)))))
 
+(test csv-missing-markers-are-opt-in
+  "MISSING names strings that read as NIL, so a numeric column that uses the
+   marker is typed as numbers. Without it the marker is ordinary text."
+  (let ((rows (%csv (format nil "sex,mass~%male,3750~%NA,NA~%female,~%") :missing '("NA"))))
+    (is (eql 3750 (getf (first rows) :mass)))
+    (is (null (getf (second rows) :mass)))
+    (is (null (getf (second rows) :sex)))
+    (is (null (getf (third rows) :mass))))
+  (let ((rows (%csv (format nil "sex,mass~%male,3750~%NA,NA~%"))))
+    (is (equal "3750" (getf (first rows) :mass)))
+    (is (equal "NA" (getf (second rows) :sex)))))
+
 ;;; ─── quick-chart ─────────────────────────────────────────────────────────────
 
-(defun %chart (rows) (funcall (find-symbol "QUICK-CHART" :icl-sql) rows))
+(defun %chart (rows &rest options)
+  (apply (find-symbol "QUICK-CHART" :icl-sql) rows options))
 
 (test quick-chart-scatter-of-two-numeric-columns
   "Two numeric columns give a Vega-Lite scatter of the first against the second."
@@ -220,3 +233,63 @@ other test sees a fake Lisp-Stat."
   (let ((specs (cl-user::icl-arrow-columns
                 '((:mpg 21.0d0 :hp 110) (:mpg 22.8d0 :hp 93) (:mpg 21.4d0 :hp nil)))))
     (is (search "int64" (%arrow-type-name specs "HP")))))
+(defun %enc (h name) (gethash name (gethash "encoding" h)))
+
+(test quick-chart-chosen-columns-and-colour
+  "X, Y, MARK and COLOR choose the chart; a numeric X is quantitative."
+  (let ((h (com.inuoe.jzon:parse
+            (%chart '((:species "Adelie" :flipper 181 :mass 3750 :year 2007)
+                      (:species "Gentoo" :flipper 217 :mass 5000 :year 2008))
+                    :x :flipper :y :mass :color :species :title "T"))))
+    (is (string= "T" (gethash "title" h)))
+    (is (string= "point" (gethash "type" (gethash "mark" h))))
+    (is (string= "flipper" (gethash "field" (%enc h "x"))))
+    (is (string= "quantitative" (gethash "type" (%enc h "x"))))
+    (is (string= "mass" (gethash "field" (%enc h "y"))))
+    (is (string= "species" (gethash "field" (%enc h "color"))))))
+
+(test quick-chart-text-x-keeps-data-order-and-groups-bars
+  "A text X is a bar chart in data order; with a colour the bars sit side by side."
+  (let ((h (com.inuoe.jzon:parse
+            (%chart '((:month "Jan" :sex "f" :n 1) (:month "Feb" :sex "m" :n 2))
+                    :x :month :y :n :color :sex))))
+    (is (string= "bar" (gethash "type" (gethash "mark" h))))
+    (is (string= "nominal" (gethash "type" (%enc h "x"))))
+    (multiple-value-bind (sort present) (gethash "sort" (%enc h "x"))
+      (is-true present)
+      (is (eq 'null sort)))
+    (is (string= "sex" (gethash "field" (%enc h "xOffset")))))
+  ;; The automatic bar chart keeps data order too.
+  (let ((h (com.inuoe.jzon:parse (%chart '((:month "Jan" :n 1) (:month "Feb" :n 2))))))
+    (is-true (nth-value 1 (gethash "sort" (%enc h "x"))))))
+
+(test quick-chart-x-alone-counts-rows
+  "With X and no Y the chart counts rows; :BIN makes a histogram."
+  (let ((h (com.inuoe.jzon:parse
+            (%chart '((:age 22) (:age 38) (:age 4)) :x :age :mark "bar" :bin t))))
+    (is (string= "count" (gethash "aggregate" (%enc h "y"))))
+    (is (eq t (gethash "bin" (%enc h "x"))))))
+
+(test quick-chart-scales-size-and-tooltip
+  "LOG-X, domains, SIZE and TOOLTIP reach the spec."
+  (let ((h (com.inuoe.jzon:parse
+            (%chart '((:country "A" :gdp 500.5d0 :life 40 :pop 10)
+                      (:country "B" :gdp 30000 :life 80 :pop 90))
+                    :x :gdp :y :life :size :pop :mark :circle :log-x t
+                    :x-domain '(200 120000) :y-domain '(20 90)
+                    :tooltip '(:country :pop) :width 620))))
+    (is (string= "circle" (gethash "type" (gethash "mark" h))))
+    (is (= 620 (gethash "width" h)))
+    (is (string= "log" (gethash "type" (gethash "scale" (%enc h "x")))))
+    (is (equalp #(200 120000) (gethash "domain" (gethash "scale" (%enc h "x")))))
+    (is (equalp #(20 90) (gethash "domain" (gethash "scale" (%enc h "y")))))
+    (is (string= "pop" (gethash "field" (%enc h "size"))))
+    (is (null (%enc h "order")))
+    (is (= 2 (length (%enc h "tooltip"))))))
+
+(test quick-chart-order-draws-a-path
+  "ORDER gives the drawing order of a line, for paths that double back."
+  (let ((h (com.inuoe.jzon:parse
+            (%chart '((:t 0 :x 1 :z 2) (:t 1 :x 0 :z 3)) :mark "line" :x :x :y :z :order :t))))
+    (is (string= "line" (gethash "type" (gethash "mark" h))))
+    (is (string= "t" (gethash "field" (%enc h "order"))))))

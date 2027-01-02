@@ -47,10 +47,27 @@ function setupModalCloseButtons(container) {
   container.querySelectorAll('.modal-close-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const backdrop = btn.closest('.modal-backdrop');
-      if (backdrop) backdrop.remove();
+      if (backdrop) closeModal(backdrop);
     });
   });
 }
+
+// Close a modal and hand the keyboard back to the REPL
+function closeModal(backdrop) {
+  backdrop.remove();
+  if (terminal) terminal.focus();
+}
+
+// Escape closes the topmost modal. Capture phase, so the terminal and
+// dockview handlers don't see the key.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const open = document.querySelectorAll('.modal-backdrop');
+  if (!open.length) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeModal(open[open.length - 1]);
+}, true);
 
 // Check for updates
 async function checkForUpdates() {
@@ -60,7 +77,7 @@ async function checkForUpdates() {
   const backdrop = document.createElement('div');
   backdrop.id = 'update-backdrop';
   backdrop.className = 'modal-backdrop';
-  backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
+  backdrop.onclick = (e) => { if (e.target === backdrop) closeModal(backdrop); };
 
   const modal = document.createElement('div');
   modal.className = 'modal-dialog update-dialog';
@@ -131,6 +148,13 @@ function compareVersions(a, b) {
   return 0;
 }
 
+// Where this script's sibling assets live. Absolute /assets/ paths break when
+// the page is hosted under a sub-path (the wasm demo).
+const ASSET_BASE = (() => {
+  const src = document.currentScript && document.currentScript.src;
+  return src ? src.slice(0, src.lastIndexOf('/') + 1) : '/assets/';
+})();
+
 // About dialog
 function showAboutDialog() {
   // Remove existing dialog if any
@@ -140,13 +164,13 @@ function showAboutDialog() {
   const backdrop = document.createElement('div');
   backdrop.id = 'about-backdrop';
   backdrop.className = 'modal-backdrop';
-  backdrop.onclick = (e) => { if (e.target === backdrop) backdrop.remove(); };
+  backdrop.onclick = (e) => { if (e.target === backdrop) closeModal(backdrop); };
 
   const modal = document.createElement('div');
   modal.className = 'modal-dialog';
   modal.innerHTML = `
     <div class="about-header">
-      <img src="/assets/favicon-192.png" alt="ICL" class="about-logo">
+      <img src="${ASSET_BASE}favicon-192.png" alt="ICL" class="about-logo">
       <div>
         <h2 class="about-title">Interactive Common Lisp</h2>
         <div class="about-version">Version ${ICL_CONFIG.version}</div>
@@ -173,7 +197,7 @@ function showAboutDialog() {
     <div class="about-links">
       <a href="https://github.com/atgreen/icl" target="_blank" class="about-link">Project on GitHub</a>
       <span class="about-sep">|</span>
-      <a href="/assets/OPEN-SOURCE-NOTICES.txt" target="_blank" class="about-link">Open Source Notices</a>
+      <a href="${ASSET_BASE}OPEN-SOURCE-NOTICES.txt" target="_blank" class="about-link">Open Source Notices</a>
     </div>
     <button class="about-close modal-close-btn">Close</button>
   `;
@@ -207,6 +231,17 @@ const pendingInspections = new Map();  // panelId -> last inspection msg
 let classGraphCounter = 0;
 const graphvizStates = new Map();  // panelId -> GraphvizPanel instance
 const pendingClassGraphs = new Map();  // panelId -> pending graph messages
+
+// Transient notice, bottom right. Replaces text that would otherwise be
+// printed over the REPL prompt.
+function showToast(text) {
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.setAttribute('role', 'status');
+  toast.textContent = text;
+  document.body.appendChild(toast);
+  setTimeout(() => toast.remove(), 4000);
+}
 
 // Connection status indicator
 function updateConnectionStatus(connected) {
@@ -277,6 +312,9 @@ ws.onmessage = (e) => {
       break;
     case 'symbol-clicked':
       handleSymbolClicked(msg);
+      break;
+    case 'notice':
+      showToast(msg.text);
       break;
     case 'theme':
       applyTheme(msg.data);
@@ -1234,7 +1272,8 @@ function handleVizRefresh(msg) {
         break;
       }
       default:
-        state.element.innerHTML = '<div style="padding:20px;color:var(--fg-secondary);">Unknown type: ' + vizType + '</div>';
+        state.element.innerHTML = '<div style="padding:20px;color:var(--fg-secondary);"></div>';
+        state.element.firstChild.textContent = msg.error || ('Unknown type: ' + vizType);
     }
   }
 }
@@ -1512,9 +1551,10 @@ function renderSymbols(filter = '') {
   }
   el.innerHTML = filtered
     .map(s => {
-      const [name] = s;
+      const [name, kind] = s;
       const selected = (selectedSymbol && name.toUpperCase() === selectedSymbol.toUpperCase()) ? 'selected' : '';
-      return `<div class="list-item ${selected}" data-symbol="${name.replace(/"/g, '&quot;')}">${name}</div>`;
+      const badge = kind ? `<span class="kind-badge kind-${kind}" title="${kind}">${kind.charAt(0)}</span>` : '';
+      return `<div class="list-item ${selected}" data-symbol="${name.replace(/"/g, '&quot;')}">${badge}${name}</div>`;
     }).join('');
 }
 
@@ -2051,6 +2091,32 @@ function inspectSymbolAtCursor(e) {
   }
 }
 
+// Keyboard flow for a filter box: Down/Up move a cursor through the list,
+// Enter selects the cursor item (or the only match), Escape clears the filter.
+function setupFilterKeys(input, listId) {
+  input.addEventListener('keydown', (e) => {
+    const list = document.getElementById(listId);
+    if (!list) return;
+    const items = Array.from(list.querySelectorAll('.list-item'));
+    let idx = items.findIndex(i => i.classList.contains('kbd-cursor'));
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!items.length) return;
+      if (idx >= 0) items[idx].classList.remove('kbd-cursor');
+      idx = e.key === 'ArrowDown' ? Math.min(idx + 1, items.length - 1) : Math.max(idx - 1, 0);
+      items[idx].classList.add('kbd-cursor');
+      items[idx].scrollIntoView({block: 'nearest'});
+    } else if (e.key === 'Enter') {
+      const target = idx >= 0 ? items[idx] : (items.length === 1 ? items[0] : null);
+      if (target) { e.preventDefault(); target.click(); }
+    } else if (e.key === 'Escape' && input.value) {
+      e.stopPropagation();
+      input.value = '';
+      input.dispatchEvent(new Event('input'));
+    }
+  });
+}
+
 // Panel classes for Dockview
 class PackagesPanel {
   constructor() {
@@ -2065,6 +2131,7 @@ class PackagesPanel {
     const filterInput = this._element.querySelector('#package-filter');
     if (filterInput) {
       filterInput.addEventListener('input', (e) => renderPackages(e.target.value));
+      setupFilterKeys(filterInput, 'package-list');
     }
   }
   get element() { return this._element; }
@@ -2084,6 +2151,7 @@ class SymbolsPanel {
     const filterInput = this._element.querySelector('#symbol-filter');
     if (filterInput) {
       filterInput.addEventListener('input', (e) => renderSymbols(e.target.value));
+      setupFilterKeys(filterInput, 'symbol-list');
     }
   }
   get element() { return this._element; }
@@ -3865,7 +3933,7 @@ class TerminalPanel {
     this._element = document.createElement('div');
     this._element.className = 'terminal-container';
     this._element.id = 'terminal';
-    // Inner wrapper allows horizontal scrolling - it expands to terminal's natural width
+    // Inner wrapper is what the fit addon measures
     this._inner = document.createElement('div');
     this._inner.className = 'terminal-inner';
     this._element.appendChild(this._inner);
@@ -3886,12 +3954,11 @@ class TerminalPanel {
         cursorBlink: true,
         fontFamily: "'JetBrains Mono', monospace",
         fontSize: 14,
-        cols: 500,  // Wide columns to prevent wrapping - enables horizontal scroll
         theme: initialTheme
       });
       fitAddon = new FitAddon.FitAddon();
       terminal.loadAddon(fitAddon);
-      terminal.open(this._inner);  // Open into inner wrapper for horizontal scroll
+      terminal.open(this._inner);
 
       // Send all input directly to Lisp - the editor handles everything
       terminal.onData(data => {
@@ -4006,27 +4073,32 @@ class TerminalPanel {
         if (terminal) terminal.element.style.cursor = '';
       });
 
-      // Refit on resize - only fit rows, use wide fixed columns for horizontal scroll
+      // Tell Lisp the terminal size so the line editor wraps at the real width
+      const sendSize = () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({type: 'terminal-resize', cols: terminal.cols, rows: terminal.rows}));
+        }
+      };
+      terminal.onResize(sendSize);
+
+      // Refit columns and rows to the pane on every resize
       const doFit = () => {
-        try {
-          const dims = fitAddon.proposeDimensions();
-          if (dims && dims.rows) {
-            // Keep wide columns (no wrap), only resize rows to fit container height
-            terminal.resize(500, dims.rows);
-          }
-        } catch(e) {}
+        try { fitAddon.fit(); } catch(e) {}
       };
       new ResizeObserver(doFit).observe(this._element);
 
       // Signal terminal ready after layout has settled
       const signalReady = () => {
         doFit();
-        if (ws.readyState === WebSocket.OPEN) {
+        // Size goes first so the REPL starts with the right width
+        const ready = () => {
+          sendSize();
           ws.send(JSON.stringify({type: 'terminal-ready'}));
+        };
+        if (ws.readyState === WebSocket.OPEN) {
+          ready();
         } else {
-          ws.addEventListener('open', () => {
-            ws.send(JSON.stringify({type: 'terminal-ready'}));
-          }, {once: true});
+          ws.addEventListener('open', ready, {once: true});
         }
       };
 

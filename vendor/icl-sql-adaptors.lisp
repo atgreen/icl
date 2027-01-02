@@ -120,7 +120,9 @@ built-in CSV reader instead.")
 (defun %duckdb (script)
   "Run SCRIPT through the DuckDB CLI, returning its CSV output (signals on error)."
   (multiple-value-bind (out err code)
-      (uiop:run-program (list *duckdb-program* "-csv" "-c" script)
+      ;; -nullvalue '': print SQL NULL as an empty field, which reads as NIL.
+      ;; The CLI's default is the text NULL, which came back as a string.
+      (uiop:run-program (list *duckdb-program* "-csv" "-nullvalue" "" "-c" script)
                         :output :string :error-output :string :ignore-error-status t)
     (unless (eql code 0)
       (error "duckdb: ~A" (string-trim '(#\Newline #\Space) (or err ""))))
@@ -238,9 +240,12 @@ exporting it to a temp CSV). Returns a string (possibly empty)."
     (setf (gethash key seen) t)
     (intern key :keyword)))
 
-(defun parse-csv (text &key (separator #\,))
+(defun parse-csv (text &key (separator #\,) missing)
   "Parse CSV TEXT (the first record is the header) into a list of plists, one
-per row, keyed by keywords made from the header names."
+per row, keyed by keywords made from the header names. An empty field reads as
+NIL. MISSING is a list of further strings that mean \"no value\", such as
+(\"NA\"); a field equal to one of them also reads as NIL, so a numeric column
+that uses the marker is still read as numbers."
   (let* ((text (if (and (plusp (length text)) (char= (char text 0) (code-char #xFEFF)))
                    (subseq text 1) text))
          (records (%split-csv-records text separator)))
@@ -252,7 +257,11 @@ per row, keyed by keywords made from the header names."
              (rows (mapcar (lambda (r)
                              (let ((v (make-array ncols :initial-element nil)))
                                (loop for f in r for i from 0 below ncols
-                                     do (setf (aref v i) (if (zerop (length f)) nil f)))
+                                     do (setf (aref v i)
+                                              (if (or (zerop (length f))
+                                                      (member f missing :test #'string=))
+                                                  nil
+                                                  f)))
                                v))
                            (rest records))))
         ;; Type each column: numeric only if every non-empty value is a number.
@@ -265,12 +274,14 @@ per row, keyed by keywords made from the header names."
         (mapcar (lambda (v) (loop for k in keys for j from 0 append (list k (aref v j))))
                 rows)))))
 
-(defun read-csv-file (path &key separator)
+(defun read-csv-file (path &key separator missing)
   "Read the CSV (or, by extension, TSV) file at PATH into a list of plists with
-the built-in reader. SEPARATOR overrides the one chosen from the extension."
+the built-in reader. SEPARATOR overrides the one chosen from the extension.
+MISSING lists strings that mean \"no value\", as for PARSE-CSV."
   (let ((sep (or separator
                  (if (string-equal (or (pathname-type (pathname path)) "") "tsv") #\Tab #\,))))
-    (parse-csv (uiop:read-file-string path :external-format :utf-8) :separator sep)))
+    (parse-csv (uiop:read-file-string path :external-format :utf-8)
+               :separator sep :missing missing)))
 
 ;;; ─── Library bridges (all optional, probed at run time) ──────────────────────
 
@@ -443,37 +454,109 @@ data-frame views for NAMES) and return the result via the named adaptor."
 
 (defun %field-name (key) (string-downcase (string key)))
 
-(defun quick-chart (table &key (max-rows 5000))
+(defun %json (v) (with-output-to-string (out) (%json-value v out)))
+
+(defun %json-object (&rest keys-and-values)
+  "A JSON object from alternating keys and values. Each value is JSON text
+already; a NIL value leaves its key out."
+  (format nil "{~{~A:~A~^,~}}"
+          (loop for (k v) on keys-and-values by #'cddr
+                when v collect (%json k) and collect v)))
+
+(defun %numeric-column-p (rows key)
+  (and (some (lambda (r) (getf r key)) rows)
+       (every (lambda (r) (let ((v (getf r key))) (or (null v) (realp v)))) rows)))
+
+(defun %chart-word (x) (and x (string-downcase (string x))))
+
+(defun quick-chart (table &key (max-rows 5000) mark x y color size order tooltip title
+                               bin log-x x-domain y-domain x-type
+                               (width "container") (height "container"))
   "A Vega-Lite chart (a JSON string) of TABLE — a list of plists or anything the
-auto adaptor turns into rows. Two numeric columns give a scatter plot; a text
-column and a numeric column give a bar chart; one numeric column gives a bar per
-row. With no numeric column, returns a short explanation instead."
+auto adaptor turns into rows.
+
+With no options it picks a first look: two numeric columns give a scatter plot;
+a text column and a numeric column give a bar chart; one numeric column gives a
+bar per row. With no numeric column, it returns a short explanation instead.
+
+Options choose the chart. X and Y name columns (keywords). With X alone, Y is
+the count of rows (add :BIN T for a histogram). MARK is \"point\", \"bar\",
+\"line\", \"circle\" and so on; it defaults to \"bar\" for a text X and
+\"point\" otherwise. COLOR and SIZE name columns to colour and size by; a bar
+chart with a text X and a COLOR draws the bars side by side. TOOLTIP is a list
+of columns to show on hover. ORDER names a column that gives the drawing order
+of a line's points (a path that doubles back, rather than one sorted by X).
+X-TYPE overrides the X axis type (\"ordinal\" suits
+years). LOG-X, X-DOMAIN and Y-DOMAIN set the scales. Text categories keep the
+order they have in the data. WIDTH and HEIGHT are pixels, or \"container\"."
   (let* ((rows (if (listp table) table
                    (result->rows (or (find-adaptor "auto") (make-instance 'auto-adaptor)) table)))
          (rows (subseq rows 0 (min max-rows (length rows))))
          (keys (%keys rows))
-         (numeric (remove-if-not
-                   (lambda (k) (and (some (lambda (r) (getf r k)) rows)
-                                    (every (lambda (r) (let ((v (getf r k))) (or (null v) (realp v)))) rows)))
-                   keys))
+         (numeric (remove-if-not (lambda (k) (%numeric-column-p rows k)) keys))
          (text (find-if (lambda (k) (and (not (member k numeric))
                                          (some (lambda (r) (stringp (getf r k))) rows)))
-                        keys)))
-    (if (null numeric)
-        "quick-chart: no numeric column to plot."
-        (multiple-value-bind (mark x xtype y)
-            (cond ((second numeric) (values "point" (first numeric) "quantitative" (second numeric)))
-                  (text (values "bar" text "nominal" (first numeric)))
-                  (t (values "bar" :row "ordinal" (first numeric))))
+                        keys))
+         (count-rows (and x (null y))))
+    ;; No X: choose the columns, as a first look at the table.
+    (unless x
+      (when (null numeric)
+        (return-from quick-chart "quick-chart: no numeric column to plot."))
+      (cond ((second numeric) (setf x (first numeric) y (second numeric)))
+            (text (setf x text y (first numeric)))
+            (t (setf x :row y (first numeric) x-type (or x-type "ordinal")))))
+    (let* ((x-type (or (%chart-word x-type)
+                       (if (%numeric-column-p rows x) "quantitative" "nominal")))
+           (nominal (string= x-type "nominal"))
+           (quantitative (string= x-type "quantitative"))
+           (mark (or (%chart-word mark) (if quantitative "point" "bar")))
+           (bar (string= mark "bar")))
+      (flet ((field (key) (%json (%field-name key)))
+             (domain (d) (and d (format nil "[~{~A~^,~}]" (mapcar #'%json d)))))
+        (%json-object
+         "$schema" (%json "https://vega.github.io/schema/vega-lite/v5.json")
+         "title" (and title (%json title))
+         "width" (%json width)
+         "height" (%json height)
+         "mark" (if (or color size order tooltip title)
+                    (%json-object "type" (%json mark) "tooltip" "true")
+                    (%json mark))
+         "encoding"
+         (%json-object
+          "x" (%json-object
+               "field" (field x) "type" (%json x-type)
+               ;; Keep categories in data order, not alphabetical.
+               "sort" (and nominal "null")
+               "bin" (and bin "true")
+               "scale" (and quantitative (not bin) (or log-x x-domain (not bar))
+                            (%json-object "type" (and log-x (%json "log"))
+                                          "domain" (domain x-domain)
+                                          "zero" (and (not bar) "false"))))
+          "y" (if count-rows
+                  (%json-object "aggregate" (%json "count") "type" (%json "quantitative"))
+                  (%json-object
+                   "field" (field y) "type" (%json "quantitative")
+                   "scale" (and (or y-domain (not bar))
+                                (%json-object "domain" (domain y-domain)
+                                              "zero" (and (not bar) "false")))))
+          "color" (and color (%json-object "field" (field color) "type" (%json "nominal")))
+          ;; Side-by-side bars when a bar chart is split by colour.
+          "xOffset" (and color nominal bar (%json-object "field" (field color)))
+          "size" (and size (%json-object "field" (field size)
+                                         "type" (%json "quantitative")
+                                         "scale" (%json-object "range" "[20,1500]")
+                                         "legend" "null"))
+          "order" (and order (%json-object "field" (field order)
+                                           "type" (%json "quantitative")))
+          "tooltip" (and tooltip
+                         (format nil "[~{~A~^,~}]"
+                                 (mapcar (lambda (k) (%json-object "field" (field k)))
+                                         tooltip))))
+         "data"
+         (%json-object
+          "values"
           (with-output-to-string (out)
-            (format out "{\"$schema\":\"https://vega.github.io/schema/vega-lite/v5.json\",")
-            (format out "\"width\":\"container\",\"height\":\"container\",\"mark\":")
-            (%json-string mark out)
-            (format out ",\"encoding\":{\"x\":{\"field\":")
-            (%json-string (%field-name x) out)
-            (format out ",\"type\":\"~A\"},\"y\":{\"field\":" xtype)
-            (%json-string (%field-name y) out)
-            (format out ",\"type\":\"quantitative\"}},\"data\":{\"values\":[")
+            (write-char #\[ out)
             (loop for r in rows for i from 1 for first = t then nil
                   do (unless first (write-char #\, out))
                      (write-char #\{ out)
@@ -484,4 +567,4 @@ row. With no numeric column, returns a short explanation instead."
                               (write-char #\: out)
                               (%json-value v out))
                      (write-char #\} out))
-            (write-string "]}}" out))))))
+            (write-char #\] out))))))))

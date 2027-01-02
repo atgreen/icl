@@ -25,6 +25,7 @@ function loadNotebook() {
     globalThis.nbPreviewAllows = nbPreviewAllows;
     globalThis.nbPreviewRenders = nbPreviewRenders;
     globalThis.nbSafeHref = nbSafeHref;
+    globalThis.nbSymbolRegExp = nbSymbolRegExp;
     globalThis.nbMarkdownInline = nbMarkdownInline;
     globalThis.nbOutputsForSave = nbOutputsForSave;
     globalThis.nbArrayBufferToBase64 = nbArrayBufferToBase64;
@@ -225,4 +226,16 @@ test('very large outputs are replaced before sending a save', () => {
 test('base64 of a large buffer matches Node', () => {
   const buf = new Uint8Array(200000).map((_, i) => i % 256);
   assert.equal(nb.nbArrayBufferToBase64(buf.buffer), Buffer.from(buf).toString('base64'));
+});
+
+test('nbSymbolRegExp matches whole Lisp symbols, earmuffs included', () => {
+  const { nb } = loadNotebook();
+  const re = (sym) => nb.nbSymbolRegExp(sym);
+  assert.ok(re('*SIGMA*').test('(lorenz *sigma* *rho*)'));
+  assert.ok(re('*SIGMA*').test("(symbol-value '*sigma*)"));
+  assert.ok(re('N').test('(* n 2)'));
+  assert.ok(re('N').test('n'));
+  assert.ok(!re('N').test('(print name)'));
+  assert.ok(!re('*SIGMA*').test('(print *sigma*-old)'));
+  assert.ok(!re('RATE').test('(print *rate*)'));
 });

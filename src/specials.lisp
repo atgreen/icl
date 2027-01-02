@@ -109,6 +109,9 @@
 (defvar *browser-terminal-active* nil
   "T when running the REPL against a browser-based terminal (xterm.js).")
 
+(defvar *browser-terminal-cols* 80
+  "Column count of the browser terminal, as last reported by the page.")
+
 (defvar *want-mouse-tracking* nil
   "When T, enter-raw-mode enables SGR mouse tracking.")
 

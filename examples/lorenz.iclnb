@@ -1,0 +1,101 @@
+(:iclnb 1 :title "The Lorenz Attractor" :backend-info nil
+ :next-id 8 :view :report :cells
+ ((:id 1 :kind :markdown :source
+   "# The Lorenz Attractor
+
+A port of the classic Jupyter demo. In 1963 Edward Lorenz reduced a model of
+atmospheric convection to three coupled equations:
+
+```
+dx/dt = sigma (y - x)
+dy/dt = x (rho - z) - y
+dz/dt = x y - beta z
+```
+
+For the right parameters the solution never settles and never repeats. It
+traces the butterfly-shaped *strange attractor*. The maths is plain Common Lisp and
+the charts come from `icl-sql:quick-chart`. Drag the sliders and the charts redraw.
+
+This notebook opens in the report view and runs itself. Hover over a result
+and click **Show code** to see the Lisp behind it, or click **Edit** in the
+toolbar for the full notebook.
+"
+   :exec-count nil :outputs nil)
+  (:id 2 :kind :code :source
+   ";; The three parameters, each bound to a slider. Moving a slider sets the
+;; variable and re-runs every cell that mentions it.
+(defvar *sigma* 10)
+(defvar *rho* 28)
+(defvar *beta* 2.7)
+(slider '*sigma* :min 0 :max 20 :step 0.5 :label \"sigma\")
+(slider '*rho* :min 0 :max 50 :step 0.5 :label \"rho\")
+(slider '*beta* :min 0.5 :max 4 :step 0.1 :label \"beta\")
+(values)   ; nothing to print
+"
+   :exec-count nil :outputs nil)
+  (:id 3 :kind :code :source
+   ";; Integrate the system with fourth-order Runge-Kutta.
+;; Returns a list of (t x y z) samples.
+(defun lorenz-trajectory (sigma rho beta
+                          &key (start '(1d0 1d0 1d0)) (dt 0.01d0) (steps 3000))
+  (let ((sigma (float sigma 1d0)) (rho (float rho 1d0)) (beta (float beta 1d0)))
+    (labels ((deriv (p)
+               (destructuring-bind (x y z) p
+                 (list (* sigma (- y x))
+                       (- (* x (- rho z)) y)
+                       (- (* x y) (* beta z)))))
+             (nudge (p k h)
+               (mapcar (lambda (a b) (+ a (* h b))) p k))
+             (rk4 (p)
+               (let* ((k1 (deriv p))
+                      (k2 (deriv (nudge p k1 (/ dt 2))))
+                      (k3 (deriv (nudge p k2 (/ dt 2))))
+                      (k4 (deriv (nudge p k3 dt))))
+                 (mapcar (lambda (a b c d e)
+                           (+ a (* (/ dt 6) (+ b (* 2 c) (* 2 d) e))))
+                         p k1 k2 k3 k4))))
+      (loop for i from 0 below steps
+            for p = start then (rk4 p)
+            collect (cons (* i dt) p)))))
+(values)   ; nothing to print
+"
+   :exec-count nil :outputs nil)
+  (:id 4 :kind :markdown :source
+   "## The butterfly
+
+The x-z projection of one trajectory. With the defaults (sigma 10, rho 28,
+beta 2.7) the path loops around two lobes and switches between them
+unpredictably. Try rho below 24: the butterfly collapses into a spiral that
+settles on a fixed point.
+"
+   :exec-count nil :outputs nil)
+  (:id 5 :kind :code :source
+   ";; ORDER draws the points in time order, so the line follows the path.
+(icl-sql:quick-chart
+ (loop for (time x y z) in (lorenz-trajectory *sigma* *rho* *beta*)
+       collect (list :t time :x x :z z))
+ :mark \"line\" :x :x :y :z :order :t :width 560
+ :title (format nil \"Lorenz attractor: sigma ~,1F, rho ~,1F, beta ~,1F\" *sigma* *rho* *beta*))
+"
+   :exec-count nil :outputs nil)
+  (:id 6 :kind :markdown :source
+   "## Sensitive dependence on initial conditions
+
+Two runs that start one part in a hundred thousand apart. They track each
+other for a while and then diverge completely. This is the \"butterfly
+effect\", and it is why long-range weather forecasts fail.
+"
+   :exec-count nil :outputs nil)
+  (:id 7 :kind :code :source
+   "(icl-sql:quick-chart
+ (append
+  (loop for (time x) in (lorenz-trajectory *sigma* *rho* *beta* :steps 4000)
+        collect (list :t time :x x :run \"start at x = 1\"))
+  (loop for (time x) in (lorenz-trajectory *sigma* *rho* *beta* :steps 4000
+                                            :start '(1.00001d0 1d0 1d0))
+        collect (list :t time :x x :run \"start at x = 1.00001\")))
+ :mark \"line\" :x :t :y :x :color :run :width 560
+ :max-rows 8000   ; two runs of 4000 points; the default limit is 5000
+ :title \"x(t) for two nearly identical starting points\")
+"
+   :exec-count nil :outputs nil)))

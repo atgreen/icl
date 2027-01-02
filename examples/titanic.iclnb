@@ -1,0 +1,178 @@
+(:iclnb 1 :title "Titanic: Who Survived?" :backend-info nil
+ :next-id 20 :view :report :cells
+ ((:id 1 :kind :markdown :source
+   "# Titanic: Who Survived?
+
+A port of the best-known beginner's data notebook. The file lists 891
+passengers of the RMS Titanic with their ticket class, sex, age, fare and
+whether they survived the sinking on 15 April 1912.
+
+The question is simple: who survived? The notebook loads the CSV, checks for
+missing values, and compares survival rates across groups.
+
+> [!NOTE]
+> The data file is read by a path relative to where ICL was started. Launch
+> this notebook from the root of the ICL source tree:
+> ```
+> icl --notebook examples/titanic.iclnb
+> ```
+
+This notebook opens in the report view and runs itself. Hover over a result
+and click **Show code** to see the Lisp behind it, or click **Edit** in the
+toolbar for the full notebook.
+"
+   :exec-count nil :outputs nil)
+  (:id 2 :kind :code :source
+   ";; Two small helpers for summarising rows. Each row is a plist.
+
+;; GROUP-BY: an alist of (value . rows), groups in first-seen order.
+(defun group-by (rows key)
+  (let ((groups '()))
+    (dolist (row rows)
+      (let ((group (assoc (getf row key) groups :test #'equal)))
+        (if group
+            (push row (cdr group))
+            (push (list (getf row key) row) groups))))
+    (nreverse (mapcar (lambda (g) (cons (car g) (reverse (cdr g)))) groups))))
+
+;; MEAN of a column, ignoring missing values.
+(defun mean (rows key)
+  (let ((values (remove nil (mapcar (lambda (row) (getf row key)) rows))))
+    (and values (/ (reduce #'+ values) (float (length values))))))
+(values)   ; nothing to print
+"
+   :exec-count nil :outputs nil)
+  (:id 3 :kind :markdown :source
+   "## Load the data
+
+Columns: `survived` is 1 or 0, `pclass` is the ticket class (1, 2 or 3),
+`sibsp` counts siblings and spouses aboard, `parch` counts parents and
+children aboard.
+"
+   :exec-count nil :outputs nil)
+  (:id 4 :kind :code :source
+   ";; Read the file into a list of plists, one per row, keyed by column name.
+;; Empty fields read as NIL.
+(defparameter *passengers*
+  (icl-sql:read-csv-file \"examples/datasets/titanic.csv\"))
+*passengers*
+"
+   :exec-count nil :outputs nil)
+  (:id 5 :kind :markdown :source
+   "## What is missing?
+
+Count the missing values in each column. Most cabin numbers were never
+recorded, and about a fifth of the ages are unknown.
+"
+   :exec-count nil :outputs nil)
+  (:id 6 :kind :code :source
+   "(loop for key in (loop for (key) on (first *passengers*) by #'cddr collect key)
+      for missing = (count-if (lambda (row) (null (getf row key))) *passengers*)
+      when (plusp missing)
+        collect (list :column (string-downcase key)
+                      :missing missing
+                      :percent (round (* 100 missing) (length *passengers*))))
+"
+   :exec-count nil :outputs nil)
+  (:id 7 :kind :markdown :source
+   "## Survival rates
+
+`survival` turns any grouping into a small table of passengers, survivors and
+the survival rate in percent.
+"
+   :exec-count nil :outputs nil)
+  (:id 8 :kind :code :source
+   "(defun survival (rows &rest keys)
+  \"Survival by the first of KEYS, and within it by the rest.\"
+  (if (null keys)
+      (list (list :passengers (length rows)
+                  :survived (count 1 rows :key (lambda (row) (getf row :survived)))
+                  :percent (round (* 100 (mean rows :survived)))))
+      (loop for (value . group) in (sort (group-by rows (first keys))
+                                         (lambda (a b) (string< (princ-to-string a)
+                                                                (princ-to-string b)))
+                                         :key #'car)
+            append (loop for row in (apply #'survival group (rest keys))
+                         collect (list* (first keys) value row)))))
+
+(survival *passengers*)
+"
+   :exec-count nil :outputs nil)
+  (:id 9 :kind :markdown :source
+   "## Women and children first
+
+About three in four women survived, against fewer than one in five men.
+"
+   :exec-count nil :outputs nil)
+  (:id 10 :kind :code :source
+   "(icl-sql:quick-chart (survival *passengers* :sex)
+                     :x :sex :y :percent
+                     :width 260
+                     :title \"Survival rate by sex (%)\")
+"
+   :exec-count nil :outputs nil)
+  (:id 11 :kind :markdown :source
+   "## Ticket class
+
+First-class passengers were far more likely to survive than those in third
+class.
+"
+   :exec-count nil :outputs nil)
+  (:id 12 :kind :code :source
+   "(icl-sql:quick-chart (loop for row in (survival *passengers* :pclass)
+                           collect (list* :class (format nil \"Class ~D\" (getf row :pclass)) row))
+                     :x :class :y :percent
+                     :width 300
+                     :title \"Survival rate by ticket class (%)\")
+"
+   :exec-count nil :outputs nil)
+  (:id 13 :kind :markdown :source
+   "## Class and sex together
+
+Nearly every woman in first and second class survived. Half of the
+third-class women did, which is still a better rate than the first-class men.
+"
+   :exec-count nil :outputs nil)
+  (:id 14 :kind :code :source
+   "(defparameter *class-and-sex*
+  (loop for row in (survival *passengers* :pclass :sex)
+        collect (list* :class (format nil \"Class ~D\" (getf row :pclass)) row)))
+*class-and-sex*
+"
+   :exec-count nil :outputs nil)
+  (:id 15 :kind :code :source
+   "(icl-sql:quick-chart *class-and-sex*
+                     :x :class :y :percent
+                     :color :sex :width 380
+                     :title \"Survival rate by class and sex (%)\")
+"
+   :exec-count nil :outputs nil)
+  (:id 16 :kind :markdown :source
+   "## Age
+
+A histogram of the known ages, split by outcome. Children under ten are the
+only sizeable age band where survivors outnumber those lost.
+"
+   :exec-count nil :outputs nil)
+  (:id 17 :kind :code :source
+   "(icl-sql:quick-chart (loop for row in *passengers*
+                           when (getf row :age)
+                             collect (list :age (getf row :age)
+                                           :outcome (if (= 1 (getf row :survived)) \"survived\" \"died\")))
+                     :mark \"bar\" :x :age
+                     :bin t :color :outcome
+                     :title \"Passengers by age and outcome\")
+"
+   :exec-count nil :outputs nil)
+  (:id 18 :kind :markdown :source
+   "## The same question in SQL
+
+A cell that starts with `,sql` runs a DuckDB query against the CSV file. This
+cell needs the [`duckdb`](https://duckdb.org/) command on your `PATH`;
+everything above works without it.
+"
+   :exec-count nil :outputs nil)
+  (:id 19 :kind :code :source
+   ",sql SELECT Pclass AS class, Sex AS sex, count(*) AS passengers, sum(Survived) AS survived, round(100 * avg(Survived)) AS percent FROM 'examples/datasets/titanic.csv' GROUP BY ALL ORDER BY class, sex
+"
+   :exec-count nil :outputs nil)))

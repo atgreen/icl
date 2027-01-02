@@ -198,7 +198,7 @@
 (defun safe-term-width ()
   "Return a non-zero terminal width for wrapping calculations."
   (if *browser-terminal-active*
-      500  ; Browser terminal uses 500 cols for horizontal scrolling
+      *browser-terminal-cols*  ; the page reports its fitted width
       (let ((w (or (get-terminal-size) 80)))
         (if (and (integerp w) (> w 0)) w 80))))
 

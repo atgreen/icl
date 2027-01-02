@@ -76,7 +76,11 @@ sibling `.iclnb` (your data file is never touched). `csv` and `tsv` ship built-i
 they read the file into `*df*` through the `,sql` read adaptor, so it becomes a
 [Lisp-Stat](https://lisp-stat.dev/) `data-frame` when Lisp-Stat can be loaded, and
 plain plists otherwise, and they end with a starter chart cell,
-`(icl-sql:quick-chart *df*)`, which plots the first numeric columns. Neither
+`(icl-sql:quick-chart *df*)`, which plots the first numeric columns. Give it
+options to choose the chart yourself, for example
+`(icl-sql:quick-chart *df* :x :flipper_length_mm :y :body_mass_g :color :species)`;
+`:mark`, `:size`, `:tooltip`, `:bin`, `:log-x`, `:order` and `:title` are also
+accepted. Neither
 Lisp-Stat nor DuckDB is required: without DuckDB, ICL reads the file with its
 own CSV reader (headers, quoted fields, numbers). Register your own template for
 any extension in `~/.iclrc`:
@@ -139,6 +143,22 @@ same configuration drives whichever visualization you pick:
 
 See [`examples/notebook-tour.iclnb`](examples/notebook-tour.iclnb) for a guided tour, and
 [`examples/arrow-tables.iclnb`](examples/arrow-tables.iclnb) for table/pivot examples.
+
+A notebook has two views, switched with the **Report** / **Edit** button at the
+left of its toolbar. The edit view shows every cell with its code and controls.
+The report view shows the notebook as a document: text, widgets, tables and
+charts in a reading column, with each cell's code behind a **Show code** link
+that appears on hover. The view is saved with the notebook. A notebook saved in
+the report view without results runs itself when opened.
+
+Four well-known Jupyter demos are ported as notebooks and open in the report
+view. Start each from the root of the source tree, for example
+`icl --notebook examples/lorenz.iclnb`:
+
+- [`lorenz.iclnb`](examples/lorenz.iclnb) - the Lorenz attractor, with sliders for its three parameters.
+- [`penguins.iclnb`](examples/penguins.iclnb) - Palmer Penguins: scatter plots by species and group summaries.
+- [`titanic.iclnb`](examples/titanic.iclnb) - Titanic survival rates by sex, class and age.
+- [`gapminder.iclnb`](examples/gapminder.iclnb) - life expectancy against income, with a year slider.
 
 ## Flame Graph Profiling
 
