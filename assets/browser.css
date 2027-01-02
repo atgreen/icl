@@ -25,6 +25,7 @@ body { font-family: 'JetBrains Mono', monospace; font-size: 13px; background: va
 .panel-header { padding: 8px; background: var(--bg-secondary); border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .panel-header input { width: 100%; padding: 4px 8px; background: var(--bg-tertiary); border: 1px solid var(--border); color: var(--fg-primary); border-radius: 3px; }
 .panel-header input:focus { outline: 1px solid var(--accent); }
+.panel-header input::placeholder { color: var(--fg-muted); opacity: 1; }
 .panel-header button { background: var(--bg-tertiary); border: 1px solid var(--border); color: var(--fg-primary); }
 .panel-header button:hover { background: var(--accent); color: var(--bg-primary); }
 
@@ -37,15 +38,16 @@ body { font-family: 'JetBrains Mono', monospace; font-size: 13px; background: va
 .list-item { padding: 4px 8px; cursor: pointer; color: var(--fg-primary); }
 .list-item:hover { background: var(--bg-secondary); }
 .list-item.selected { background: var(--accent); color: var(--bg-primary); }
+.list-item.kbd-cursor { outline: 1px solid var(--accent); outline-offset: -1px; }
+.kind-badge { display: inline-block; width: 1.3em; margin-right: 6px; text-align: center; font-size: 0.8em; border-radius: 3px; background: var(--bg-tertiary); color: var(--fg-muted); text-transform: uppercase; }
 
-/* Terminal with horizontal scrolling - outer container is the scroll viewport */
-.terminal-container { position: absolute; top: 0; left: 0; right: 0; bottom: 0; overflow: auto; }
-/* Inner wrapper sized to terminal's natural width */
-.terminal-container .terminal-inner { display: inline-block; min-width: 100%; height: 100%; }
+/* Terminal is fitted to the pane; long lines wrap */
+.terminal-container { position: absolute; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; background: var(--bg-primary); }
+.terminal-container .terminal-inner { width: 100%; height: 100%; }
 .terminal-container .xterm { height: 100%; }
 .terminal-container .xterm-screen { height: 100%; }
 /* Vertical scrolling handled by xterm-viewport */
-.terminal-container .xterm-viewport { height: 100%; overflow-y: auto !important; scrollbar-width: thin; scrollbar-color: var(--bg-tertiary) var(--bg-primary); }
+.terminal-container .xterm-viewport { height: 100%; background-color: var(--bg-primary) !important; overflow-y: auto !important; scrollbar-width: thin; scrollbar-color: var(--bg-tertiary) var(--bg-primary); }
 .terminal-container .xterm-viewport::-webkit-scrollbar { width: 10px; }
 .terminal-container .xterm-viewport::-webkit-scrollbar-track { background: var(--bg-primary); }
 .terminal-container .xterm-viewport::-webkit-scrollbar-thumb { background: var(--bg-tertiary); border-radius: 4px; }
@@ -398,3 +400,57 @@ body { font-family: 'JetBrains Mono', monospace; font-size: 13px; background: va
   border-radius: 4px;
 }
 .update-link:hover { background: var(--accent); color: var(--bg-primary); }
+
+/* Transient notices */
+.toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  max-width: 50vw;
+  padding: 8px 14px;
+  background: var(--bg-tertiary);
+  color: var(--fg-primary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.3);
+  z-index: 300;
+}
+
+/* ── Notebook report view ─────────────────────────────────────────────────────
+   The notebook as a document: text, controls and results in a reading column.
+   Cell headers and code are hidden; "Show code" appears on hover. The inline
+   styles these rules override belong to the edit view, hence !important. */
+.nb-code-toggle { display: none; }
+.nb-report .nb-edit-only { display: none !important; }
+.nb-report .nb-toolbar { background: var(--bg-primary) !important; border-bottom-color: transparent !important; }
+.nb-report .nb-cells { width: 100%; max-width: 880px; margin: 0 auto; padding: 16px 24px 96px !important; box-sizing: border-box; }
+.nb-report .nb-cell { position: relative; border: none !important; border-radius: 0 !important; margin-bottom: 6px !important; overflow: visible !important; outline: none !important; }
+.nb-report .nb-cell-head { display: none !important; }
+.nb-report .nb-cell-output { border-top: none !important; max-height: none !important; overflow: visible !important; }
+.nb-report .nb-cell[data-kind="markdown"] .nb-cell-output { cursor: auto !important; }
+.nb-report .nb-md { font-size: 16px; line-height: 1.65 !important; padding: 2px 0 !important; }
+.nb-report .nb-value-toggle { display: none; }
+/* Code and cell editors are hidden until "Show code". */
+.nb-report .nb-cell[data-kind="code"] > textarea,
+.nb-report .nb-cell[data-kind="code"] > .nb-code-display,
+.nb-report .nb-cell[data-kind="code"] > div:not(.nb-cell-head):not(.nb-cell-output) { display: none !important; }
+.nb-report .nb-cell.nb-show-code > .nb-code-display {
+  display: block !important; cursor: auto !important;
+  border: 1px solid var(--border); border-radius: 6px; margin: 4px 0 8px;
+  background: var(--bg-secondary) !important;
+}
+/* A cell that shows nothing (definitions only) takes no room. */
+.nb-report .nb-cell[data-kind="code"]:not(.nb-show-code):not(:has(> .nb-cell-output > *)) { display: none; }
+.nb-report .nb-cell.nb-running > .nb-cell-output { opacity: 0.5; transition: opacity 0.15s; }
+.nb-report .nb-code-toggle {
+  /* Clear of an output's own maximize and download buttons. */
+  display: block; position: absolute; top: 4px; right: 72px; z-index: 7;
+  font: 11px system-ui, sans-serif; padding: 2px 8px; cursor: pointer;
+  color: var(--fg-muted); background: var(--bg-primary);
+  border: 1px solid var(--border); border-radius: 4px;
+  opacity: 0; transition: opacity 0.12s;
+}
+.nb-report .nb-cell:hover > .nb-code-toggle,
+.nb-report .nb-code-toggle:focus-visible,
+.nb-report .nb-cell.nb-show-code > .nb-code-toggle { opacity: 1; }
+.nb-report .nb-code-toggle:hover { color: var(--fg-primary); }

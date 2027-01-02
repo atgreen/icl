@@ -275,11 +275,20 @@ function openNotebookPanel(msg) {
     title: msg.title ? ('Notebook: ' + msg.title) : 'Notebook',
     params: { title: msg.title, path: msg.path, cells: msg.cells || [],
               preview: !!msg.preview, source: msg.source || '',
+              view: msg.view === 'report' ? 'report' : 'edit',
               defaultPath: msg.defaultPath || '', notebookDir: msg.notebookDir || '' },
     position: hasTerminal ? { referencePanel: 'terminal' } : undefined
   });
   const p = dockviewApi.getPanel(panelId);
   if (p && p.api && p.api.setActive) p.api.setActive();
+  // A notebook wants the whole window: open it maximized. Escape, F11 or a
+  // double-click on the tab restores the other panes.
+  setTimeout(() => {
+    const panel = dockviewApi.getPanel(panelId);
+    try {
+      if (panel && panel.api.maximize && !panel.api.isMaximized()) panel.api.maximize();
+    } catch (e) {}
+  }, 0);
 }
 
 function handleCellResult(msg) {
@@ -289,10 +298,15 @@ function handleCellResult(msg) {
   entry.execCount = msg.execCount || null;
   nbRenderOutputs(entry.outputEl, entry.outputs);
   if (nbPanel) nbPanel._markDirty();     // outputs are part of the saved notebook
+  const failed = entry.outputs.some(o => o.kind === 'error');
+  if (entry.wrap) entry.wrap.classList.remove('nb-running');
   if (entry.execEl) {
     entry.execEl.textContent = msg.execCount ? ('[' + msg.execCount + ']') : '';
-    entry.execEl.style.color = '';   // clear the running indicator colour
+    // Clear the running indicator colour; a failed cell keeps a red badge.
+    entry.execEl.style.color = failed ? 'var(--error, #d20f39)' : '';
+    entry.execEl.title = failed ? 'This cell failed' : '';
   }
+  if (nbPanel) nbPanel._cellFinished(msg.cellId, failed);
   if (entry.timeEl) entry.timeEl.textContent = nbFmtDuration(msg.execMs);
 }
 
@@ -815,6 +829,7 @@ function nbRenderTable(div, o) {
 // The printed value, collapsed under a toggle (shown when a rich view exists).
 function nbRenderValueToggle(outEl, payload) {
   const wrap = document.createElement('div');
+  wrap.className = 'nb-value-toggle';
   const toggle = document.createElement('div');
   toggle.textContent = '▸ printed value';
   toggle.style.cssText = 'cursor:pointer;font:11px monospace;color:var(--fg-secondary);padding:2px 8px;user-select:none;';
@@ -838,6 +853,7 @@ function nbRenderTextBlob(outEl, o) {
     case 'stdout': div.style.cssText = base + 'color:var(--fg-secondary);'; div.textContent = o.payload; break;
     case 'error':  div.style.cssText = base + 'color:#e06c75;'; div.textContent = o.payload; break;
     case 'markdown':
+      div.className = 'nb-md';
       div.style.cssText = 'padding:4px 12px;color:var(--fg-primary);line-height:1.5;font-family:system-ui,-apple-system,sans-serif;';
       div.innerHTML = nbRenderMarkdown(o.payload); break;
     default: div.style.cssText = base + 'color:var(--fg-secondary);'; div.textContent = o.payload;
@@ -864,6 +880,15 @@ function nbRenderOutputs(outEl, outputs) {
   }
 }
 
+// A RegExp that finds SYMBOL as a whole Lisp symbol in cell source. \b is no
+// use here: it sees no boundary before the * of *earmuffed* names, so widgets
+// bound to them never re-ran their cells. A symbol ends at whitespace, a
+// paren, or a quote/backquote/comma character.
+function nbSymbolRegExp(symbol) {
+  const name = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(^|[\\s()\'`,@#])' + name + '(?=$|[\\s()\'`,])', 'i');
+}
+
 // Debounced reactive re-run: after a widget changes its symbol, re-run every
 // cell whose source references that symbol (except the widget's own cell).
 const nbReactTimers = {};
@@ -871,7 +896,7 @@ function nbReactToWidget(symbol, exceptCellId) {
   if (!nbPanel) return;
   clearTimeout(nbReactTimers[symbol]);
   nbReactTimers[symbol] = setTimeout(() => {
-    const re = new RegExp('\\b' + symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i');
+    const re = nbSymbolRegExp(symbol);
     for (const w of nbPanel._cells()) {
       if (w.dataset.cellId === exceptCellId) continue;
       const e = notebookCells.get(w.dataset.cellId);
@@ -957,6 +982,9 @@ class NotebookPanel {
     this._title = p.title || 'Untitled';
     this._preview = !!p.preview;          // opened from a URL: runs nothing until trusted
     this._source = p.source || '';
+    // Report view: the notebook as a document (text, controls and results).
+    // Edit view shows the cells' code and controls. Saved with the notebook.
+    this._report = p.view === 'report';
     this._defaultPath = p.defaultPath || '';
     this._notebookDir = p.notebookDir || '';
     this._selected = null;
@@ -969,6 +997,13 @@ class NotebookPanel {
     });
     let cells = p.cells && p.cells.length ? p.cells : [{ kind: 'code', source: '', outputs: [] }];
     this._build(cells);
+    // A report with no saved results would open as bare text, so run it. Only
+    // for a notebook already trusted to run: a preview waits for Trust.
+    if (this._report && !this._preview &&
+        cells.some(c => (c.kind || 'code') === 'code' && (c.source || '').trim() !== '') &&
+        !cells.some(c => c.outputs && c.outputs.length)) {
+      setTimeout(() => { if (nbPanel === this) this._runAll(); }, 0);
+    }
     // Command-mode key handling: the panel is focusable and, when no cell
     // editor is active, keys drive cell selection/insertion/deletion.
     this._element.tabIndex = -1;
@@ -1225,7 +1260,8 @@ class NotebookPanel {
     for (const [cell, viewer] of viewers) {
       try { cell.viewConfig = JSON.stringify(await viewer.save()); } catch (e) {}
     }
-    const msg = { type: 'save-notebook', path, title: this._title, cells };
+    const msg = { type: 'save-notebook', path, title: this._title, cells,
+                  view: this._report ? 'report' : 'edit' };
     if (saveId != null) msg.saveId = saveId;
     ws.send(JSON.stringify(msg));
   }
@@ -1359,6 +1395,9 @@ class NotebookPanel {
     bar.style.cssText =
       'display:flex;flex-wrap:wrap;gap:8px;padding:6px 8px;border-bottom:1px solid var(--border);' +
       'position:sticky;top:0;background:var(--bg-secondary);z-index:1;';
+    bar.className = 'nb-toolbar';
+    this._viewBtn = this._button('', () => this._setReport(!this._report), '');
+    bar.appendChild(this._viewBtn);
     bar.appendChild(this._button('New', () => this._newNotebook(), 'Start a new, empty notebook'));
     bar.appendChild(this._button('Open…', () => this._openDialog(), 'Open a notebook or data file (path, URL or upload)'));
     bar.appendChild(this._button('Upload…', () => this._pickUpload(), 'Upload a .iclnb or a data file (or drop one on the notebook)'));
@@ -1379,11 +1418,18 @@ class NotebookPanel {
     bar.appendChild(this._button('→.lisp', () => this._exportLisp(), 'Export to a loadable .lisp file'));
     bar.appendChild(this._button('→html', () => this._exportHtml(), 'Export to a self-contained HTML file'));
     bar.appendChild(this._button('→slides', () => this._exportSlides(), 'Export a reveal.js slide deck (use slide/subslide/fragment/notes/skip tags)'));
+    // Report view keeps only what a reader needs: the view switch, Run all
+    // and Contents. Everything else edits the notebook.
+    for (const b of bar.children) {
+      if (b !== this._viewBtn && !['Run all', 'Contents'].includes(b.textContent)) {
+        b.classList.add('nb-edit-only');
+      }
+    }
     this._msgEl = document.createElement('span');
     this._msgEl.style.cssText = 'margin-left:auto;font:12px sans-serif;align-self:center;';
     bar.appendChild(this._msgEl);
     this._pathEl = document.createElement('span');
-    this._pathEl.className = 'nb-path';
+    this._pathEl.className = 'nb-path nb-edit-only';
     this._pathEl.style.cssText = 'font:11px monospace;color:var(--fg-secondary);align-self:center;' +
       'max-width:32ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;';
     this._pathEl.textContent = this._path || (this._preview ? this._source : '');
@@ -1413,8 +1459,10 @@ class NotebookPanel {
     }
 
     this._cellsEl = document.createElement('div');
+    this._cellsEl.className = 'nb-cells';
     this._cellsEl.style.cssText = 'flex:1;padding:8px;';
     this._element.appendChild(this._cellsEl);
+    this._applyReport();
 
     for (const c of cells) {
       const w = this._appendCell(c.kind || 'code', c.source || '', c.outputs || [], undefined, c.viewConfig, c.tags);
@@ -1423,16 +1471,44 @@ class NotebookPanel {
     }
   }
 
+  // Switch between the report view and the edit view.
+  _setReport(on) {
+    this._report = !!on;
+    this._applyReport();
+    this._markDirty();          // the view is saved with the notebook
+  }
+  _applyReport() {
+    this._element.classList.toggle('nb-report', !!this._report);
+    if (this._viewBtn) {
+      this._viewBtn.textContent = this._report ? 'Edit' : 'Report';
+      this._viewBtn.title = this._report
+        ? 'Show the code cells and editing controls'
+        : 'Read the notebook as a document: text, controls and results';
+    }
+    // "Click to edit" is true of rendered markdown only in the edit view.
+    for (const w of this._cells()) {
+      const e = notebookCells.get(w.dataset.cellId);
+      if (e && w.dataset.kind === 'markdown') e.outputEl.title = this._report ? '' : 'Click to edit';
+    }
+    if (this._report) {
+      // Leave any cell editor and selection behind.
+      for (const w of this._cells()) { w.style.outline = ''; w.classList.remove('nb-show-code'); }
+      this._selected = null;
+    }
+  }
+
   _appendCell(kind, source, outputs, afterEl, viewConfig, tags) {
     const cellId = nbNewCellId();
     const wrap = document.createElement('div');
     wrap.dataset.cellId = cellId;
     wrap.dataset.kind = kind;
+    wrap.className = 'nb-cell';
     wrap.style.cssText =
       'margin-bottom:10px;border:1px solid var(--border);border-radius:6px;overflow:hidden;';
 
     // header row: exec badge + kind + controls
     const head = document.createElement('div');
+    head.className = 'nb-cell-head';
     head.style.cssText =
       'display:flex;align-items:center;gap:6px;padding:2px 6px;background:var(--bg-secondary);' +
       'font:11px monospace;color:var(--fg-secondary);position:relative;z-index:2;';
@@ -1486,9 +1562,25 @@ class NotebookPanel {
 
     // output (scrollable, capped height for long stdout/tables)
     const out = document.createElement('div');
+    out.className = 'nb-cell-output';
     out.style.cssText = 'border-top:1px solid var(--border);display:none;max-height:480px;overflow:auto;';
     nbRenderOutputs(out, outputs);
 
+    if (kind === 'code') {
+      // Report view only: a small link, shown on hover, that reveals the code.
+      const codeToggle = document.createElement('button');
+      codeToggle.type = 'button';
+      codeToggle.className = 'nb-code-toggle';
+      const label = () => { codeToggle.textContent = wrap.classList.contains('nb-show-code') ? 'Hide code' : 'Show code'; };
+      label();
+      codeToggle.addEventListener('mousedown', (e) => e.stopPropagation());
+      codeToggle.addEventListener('click', (e) => {
+        e.stopPropagation();
+        wrap.classList.toggle('nb-show-code');
+        label();
+      });
+      wrap.appendChild(codeToggle);
+    }
     wrap.appendChild(head);
     wrap.appendChild(ta);
     wrap.appendChild(out);
@@ -1501,8 +1593,8 @@ class NotebookPanel {
 
     if (kind === 'markdown') {
       out.style.cursor = 'pointer';
-      out.title = 'Click to edit';
-      out.addEventListener('click', () => this._editMarkdown(wrap));
+      out.title = this._report ? '' : 'Click to edit';
+      out.addEventListener('click', () => { if (!this._report) this._editMarkdown(wrap); });
       ta.addEventListener('blur', () => { if (ta.value.trim() !== '') this._renderMarkdown(wrap); });
       if (source.trim() !== '') this._renderMarkdown(wrap);
     } else {
@@ -1519,10 +1611,17 @@ class NotebookPanel {
         'background:var(--bg-primary);color:var(--fg-primary);' +
         'cursor:text;min-height:1.4em;overflow:auto;';
       disp.title = 'Click to edit in the ICL editor';
-      disp.addEventListener('mousedown', (e) => { e.preventDefault(); this._startIclEdit(wrap); });
+      // In the report view the code is for reading (and selecting), not editing.
+      disp.addEventListener('mousedown', (e) => {
+        if (this._report) return;
+        e.preventDefault(); this._startIclEdit(wrap);
+      });
       wrap.insertBefore(disp, out);
       const entry = notebookCells.get(cellId);
       if (entry) { entry.disp = disp; this._colorizeCode(entry); }
+      // The display exists only now, so a hide-input tag loaded from the file
+      // has to be applied again here; the call above found nothing to hide.
+      this._applyHideInput(wrap);
     }
 
     if (afterEl && afterEl.nextSibling) {
@@ -1557,6 +1656,8 @@ class NotebookPanel {
   _clearCellOutput(wrap) {
     const e = notebookCells.get(wrap.dataset.cellId);
     if (!e) return;
+    // A markdown cell's "output" is its own rendering, not a result to clear.
+    if (wrap.dataset.kind === 'markdown') return;
     e.outputEl.innerHTML = ''; e.outputEl.style.display = 'none';
     if (e.execEl) { e.execEl.textContent = ''; e.execEl.style.color = ''; }
     e.outputs = []; e.execCount = null;
@@ -1605,6 +1706,8 @@ class NotebookPanel {
 
   // Command-mode keyboard shortcuts (active only when no editor is focused).
   _onKeyDown(e) {
+    // The report view has no cell selection to drive and nothing to edit.
+    if (this._report) return;
     if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
       e.preventDefault(); this._openFind(); return;
     }
@@ -1696,6 +1799,12 @@ class NotebookPanel {
     if (kind === 'markdown') { this._renderMarkdown(wrap); return; }
     if (this._preview) { this._flash('This is a preview: choose Trust to run cells.'); return; }
     const entry = notebookCells.get(cellId);
+    // Nothing to run in a blank cell: it gets no number and no timing.
+    if (entry && !entry.term && wrap.querySelector('textarea').value.trim() === '') {
+      this._clearCellOutput(wrap);
+      if (entry.timeEl) entry.timeEl.textContent = '';
+      return;
+    }
     if (entry && entry.term) {
       // Being edited in the ICL editor: submit it (same path as Shift-Enter).
       ws.send(JSON.stringify({ type: 'cell-key', cellId, data: '\x1b[13;2u' }));
@@ -1703,23 +1812,59 @@ class NotebookPanel {
     }
     // Mark the cell running/queued until its result arrives.
     if (entry && entry.execEl) { entry.execEl.textContent = '[*]'; entry.execEl.style.color = 'var(--accent, #4098ff)'; }
+    wrap.classList.add('nb-running');     // the report view dims a cell until its result arrives
     this._send({ type: 'run-cell', cellId, kind, source: wrap.querySelector('textarea').value });
   }
 
+  // Run CELLS in order, one at a time, and stop at the first that fails: the
+  // cells after it usually depend on it.
+  _runSequence(cells) {
+    this._runQueue = cells.slice();
+    this._runWaiting = null;
+    this._runNext();
+  }
+  _runNext() {
+    while (this._runQueue && this._runQueue.length) {
+      const w = this._runQueue.shift();
+      if (!w.isConnected) continue;
+      const entry = notebookCells.get(w.dataset.cellId);
+      this._runCell(w);
+      // Wait only for a cell that was actually sent to the backend.
+      if (entry && entry.execEl && entry.execEl.textContent === '[*]') {
+        this._runWaiting = w.dataset.cellId;
+        return;
+      }
+    }
+    this._runQueue = null;
+    this._runWaiting = null;
+  }
+  // Called for every cell-result.
+  _cellFinished(cellId, failed) {
+    if (this._runWaiting !== cellId) return;
+    this._runWaiting = null;
+    if (failed) {
+      const skipped = this._runQueue ? this._runQueue.length : 0;
+      this._runQueue = null;
+      if (skipped) this._flash('Stopped at a failed cell; ' + skipped + ' cell' + (skipped === 1 ? '' : 's') + ' not run.');
+      return;
+    }
+    this._runNext();
+  }
+
   _runAll() {
-    for (const w of this._cellsEl.querySelectorAll('[data-cell-id]')) this._runCell(w);
+    this._runSequence(Array.from(this._cellsEl.querySelectorAll('[data-cell-id]')));
   }
 
   // Run every cell above the given one (exclusive).
   _runAbove(wrap) {
     const cs = this._cells(), i = cs.indexOf(wrap);
-    for (let k = 0; k < i; k++) this._runCell(cs[k]);
+    this._runSequence(cs.slice(0, Math.max(i, 0)));
   }
   // Run the given cell and every cell below it (inclusive).
   _runBelow(wrap) {
     const cs = this._cells(), i = cs.indexOf(wrap);
     if (i < 0) return;
-    for (let k = i; k < cs.length; k++) this._runCell(cs[k]);
+    this._runSequence(cs.slice(i));
   }
   // Restart the backend, then run the selected cell and everything below.
   _restartRunBelow(wrap) {

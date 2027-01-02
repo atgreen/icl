@@ -1,0 +1,134 @@
+(:iclnb 1 :title "Gapminder: Health and Wealth of Nations" :backend-info nil
+ :next-id 15 :view :report :cells
+ ((:id 1 :kind :markdown :source
+   "# Gapminder: Health and Wealth of Nations
+
+A port of the chart Hans Rosling made famous: life expectancy against income
+for every country, one bubble per country, sized by population. The data are
+the [gapminder](https://github.com/jennybc/gapminder) excerpt of figures
+published by the Gapminder Foundation (CC-BY): 142 countries, every five
+years from 1952 to 2007.
+
+Drag the year slider and the chart redraws.
+
+> [!NOTE]
+> The data file is read by a path relative to where ICL was started. Launch
+> this notebook from the root of the ICL source tree:
+> ```
+> icl --notebook examples/gapminder.iclnb
+> ```
+
+This notebook opens in the report view and runs itself. Hover over a result
+and click **Show code** to see the Lisp behind it, or click **Edit** in the
+toolbar for the full notebook.
+"
+   :exec-count nil :outputs nil)
+  (:id 2 :kind :code :source
+   ";; Two small helpers for summarising rows. Each row is a plist.
+
+;; GROUP-BY: an alist of (value . rows), groups in first-seen order.
+(defun group-by (rows key)
+  (let ((groups '()))
+    (dolist (row rows)
+      (let ((group (assoc (getf row key) groups :test #'equal)))
+        (if group
+            (push row (cdr group))
+            (push (list (getf row key) row) groups))))
+    (nreverse (mapcar (lambda (g) (cons (car g) (reverse (cdr g)))) groups))))
+
+;; MEAN of a column, ignoring missing values.
+(defun mean (rows key)
+  (let ((values (remove nil (mapcar (lambda (row) (getf row key)) rows))))
+    (and values (/ (reduce #'+ values) (float (length values))))))
+(values)   ; nothing to print
+"
+   :exec-count nil :outputs nil)
+  (:id 3 :kind :markdown :source
+   "## Load the data
+
+`lifeexp` is life expectancy at birth in years, `gdppercap` is income per
+person in inflation-adjusted dollars.
+"
+   :exec-count nil :outputs nil)
+  (:id 4 :kind :code :source
+   ";; Read the file into a list of plists, one per row, keyed by column name.
+(defparameter *gapminder*
+  (icl-sql:read-csv-file \"examples/datasets/gapminder.tsv\"))
+*gapminder*
+"
+   :exec-count nil :outputs nil)
+  (:id 5 :kind :markdown :source
+   "## Pick a year
+"
+   :exec-count nil :outputs nil)
+  (:id 6 :kind :code :source
+   "(defvar *year* 2007)
+(slider '*year* :min 1952 :max 2007 :step 5 :label \"year\")
+(values)   ; nothing to print
+"
+   :exec-count nil :outputs nil)
+  (:id 7 :kind :markdown :source
+   "## Health against wealth
+
+Each bubble is a country. Income is on a log scale, so each step to the right
+is a tenfold increase. The axes are fixed, so moving the slider shows the
+whole world drifting up and to the right. Hover over a bubble to see the
+country.
+"
+   :exec-count nil :outputs nil)
+  (:id 8 :kind :code :source
+   "(icl-sql:quick-chart (remove-if-not (lambda (row) (eql (getf row :year) *year*)) *gapminder*)
+                     :mark \"circle\" :x :gdppercap :y :lifeexp
+                     :size :pop :color :continent :log-x t
+                     :x-domain '(200 120000) :y-domain '(20 90)
+                     :tooltip '(:country :lifeexp :gdppercap :pop)
+                     :width 620
+                     :title (format nil \"Life expectancy and income, ~D\" *year*))
+"
+   :exec-count nil :outputs nil)
+  (:id 9 :kind :markdown :source
+   "## Richest and poorest
+
+The five countries with the highest and the lowest income in the chosen year.
+"
+   :exec-count nil :outputs nil)
+  (:id 10 :kind :code :source
+   "(let ((ranked (sort (remove-if-not (lambda (row) (eql (getf row :year) *year*)) *gapminder*)
+                    #'> :key (lambda (row) (getf row :gdppercap)))))
+  (loop for row in (append (subseq ranked 0 5) (last ranked 5))
+        collect (list :country (getf row :country)
+                      :continent (getf row :continent)
+                      :income (round (getf row :gdppercap))
+                      :life_expectancy (getf row :lifeexp))))
+"
+   :exec-count nil :outputs nil)
+  (:id 11 :kind :markdown :source
+   "## Life expectancy by continent
+
+The average across the countries of each continent, not weighted by
+population. Every continent gains, and Africa's progress stalls in the 1990s
+with the HIV/AIDS epidemic.
+"
+   :exec-count nil :outputs nil)
+  (:id 12 :kind :code :source
+   "(icl-sql:quick-chart (loop for (continent . rows) in (group-by *gapminder* :continent)
+                           append (loop for (year . group) in (group-by rows :year)
+                                        collect (list :continent continent :year year
+                                                      :lifeexp (mean group :lifeexp))))
+                     :mark \"line\" :x :year :y :lifeexp
+                     :color :continent :x-type \"ordinal\"
+                     :title \"Mean life expectancy by continent\")
+"
+   :exec-count nil :outputs nil)
+  (:id 13 :kind :markdown :source
+   "## The same question in SQL
+
+A cell that starts with `,sql` runs a DuckDB query against the data file.
+This cell needs the [`duckdb`](https://duckdb.org/) command on your `PATH`;
+everything above works without it.
+"
+   :exec-count nil :outputs nil)
+  (:id 14 :kind :code :source
+   ",sql SELECT continent, year, round(sum(pop * lifeExp) / sum(pop), 1) AS weighted_life_expectancy, round(sum(pop) / 1e9, 2) AS population_billions FROM 'examples/datasets/gapminder.tsv' WHERE year IN (1952, 1977, 2007) GROUP BY ALL ORDER BY continent, year
+"
+   :exec-count nil :outputs nil)))

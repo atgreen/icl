@@ -145,6 +145,21 @@
     (icl::notebook-add-cell nb :kind :markdown :source "# Notes")
     nb))
 
+(test notebook-view-roundtrips-and-is-optional
+  "A notebook's view (:report) survives the file format; without one the form
+   has no :view key, and an unknown view reads as the editing view."
+  (let ((nb (%sample-notebook)))
+    (is (null (getf (cddr (icl::notebook->sexp nb)) :view)))
+    (is (null (member :view (icl::notebook->sexp nb))))
+    (setf (icl::notebook-view nb) :report)
+    (let ((form (icl::notebook->sexp nb)))
+      (is (eq :report (getf (cddr form) :view)))
+      (is (eq :report (icl::notebook-view (icl::sexp->notebook form))))
+      (is (= (icl::notebook-cell-count nb)
+             (icl::notebook-cell-count (icl::sexp->notebook form)))))
+    (is (null (icl::notebook-view
+               (icl::sexp->notebook '(:iclnb 1 :title "x" :view :sideways :cells nil)))))))
+
 (test notebook-sexp-roundtrips-in-memory
   "notebook->sexp / sexp->notebook preserves cells, kinds, sources, outputs."
   (let* ((nb (%sample-notebook))

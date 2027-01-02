@@ -81,6 +81,20 @@ uploads, file listing and URL preview for notebooks"
     (loop for (k v) on kv by #'cddr do (setf (gethash k h) v))
     h))
 
+(test notebook-save-keeps-the-view
+  "The browser's view is saved with the notebook and sent back when it reopens."
+  (with-tmp-dir (d)
+    (let ((path (merge-pathnames "nb.iclnb" d))
+          (cells (%wire-cells (%jobj "kind" "code" "source" "(+ 1 2)"))))
+      (icl::notebook-save-from-wire path "nb" cells 1 "report")
+      (let ((nb (icl::load-notebook path)))
+        (is (eq :report (icl::notebook-view nb)))
+        (is (string= "report" (gethash "view" (icl::notebook-open-message nb)))))
+      (icl::notebook-save-from-wire path "nb" cells 2 "edit")
+      (let ((nb (icl::load-notebook path)))
+        (is (null (icl::notebook-view nb)))
+        (is (string= "edit" (gethash "view" (icl::notebook-open-message nb))))))))
+
 (test save-keeps-outputs-and-exec-count
   "Saving from the browser stores outputs and exec-count; loading gives them back."
   (with-tmp-dir (d)

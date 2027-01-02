@@ -176,6 +176,12 @@ and uploads of files over ~768 KB."
            (when *current-notebook*
              (open-notebook-panel *current-notebook*)))
 
+          ;; Terminal was fitted to its pane - remember the width for wrapping
+          ((string= type "terminal-resize")
+           (let ((cols (gethash "cols" json)))
+             (when (and (integerp cols) (plusp cols))
+               (setf *browser-terminal-cols* cols))))
+
           ;; Terminal input - send each character
           ((string= type "input")
            (let ((data (gethash "data" json)))
@@ -321,7 +327,7 @@ and uploads of files over ~768 KB."
              (when symbol-name
                (bt:make-thread
                 (lambda ()
-                  (send-source-for-symbol symbol-name))
+                  (send-source-for-symbol symbol-name client))
                 :name "get-source-handler"))))
 
           ;; Client reports dark mode preference
@@ -488,6 +494,8 @@ and uploads of files over ~768 KB."
              (bt:make-thread
               (lambda ()
                 (ignore-errors (restart-backend))
+                ;; A fresh image starts counting cells from [1] again.
+                (setf *notebook-exec-counter* 0)
                 (dolist (c (hunchensocket:clients *repl-resource*))
                   (let ((obj (make-hash-table :test 'equal)))
                     (setf (gethash "type" obj) "notebook-restarted"
@@ -528,11 +536,12 @@ and uploads of files over ~768 KB."
            (let ((path (gethash "path" json))
                  (title (gethash "title" json))
                  (cells (gethash "cells" json))
-                 (save-id (gethash "saveId" json)))
+                 (save-id (gethash "saveId" json))
+                 (view (gethash "view" json)))
              (if (and (stringp path) (plusp (length path)))
                  (bt:make-thread
                   (lambda ()
-                    (notebook-handle-save client path title cells save-id))
+                    (notebook-handle-save client path title cells save-id view))
                   :name "notebook-save-handler")
                  (%send-json client (%notebook-reply "notebook-error"
                                                      "message" "The notebook has no path to save to."
@@ -663,17 +672,27 @@ and uploads of files over ~768 KB."
         (setf (gethash "documentation" obj) nil)
         (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj))))))
 
-(defun send-source-for-symbol (symbol-name)
+(defun send-notice (client text)
+  "Show TEXT as a transient notice in the page.
+Use this for replies to page actions: printing them would land on the REPL's
+prompt line."
+  (let ((obj (make-hash-table :test 'equal)))
+    (setf (gethash "type" obj) "notice"
+          (gethash "text" obj) text)
+    (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj))))
+
+(defun send-source-for-symbol (symbol-name client)
   "Find and open source for SYMBOL-NAME (triggered from Symbol Info panel)."
   (browser-log "send-source-for-symbol: symbol-name=~S" symbol-name)
   (handler-case
       (let ((locations (slynk-find-definitions symbol-name)))
         (if locations
             (open-source-for-definition (first locations) symbol-name)
-            (format *error-output* "~&No source location found for: ~A~%" symbol-name)))
+            (send-notice client (format nil "No source location found for ~A" symbol-name))))
     (error (e)
       (browser-log "send-source-for-symbol: ERROR ~A" e)
-      (format *error-output* "~&Error finding source: ~A~%" e))))
+      (ignore-errors
+        (send-notice client (format nil "Error finding source: ~A" e))))))
 
 (defun send-lisp-info (client)
   "Send Lisp implementation info to CLIENT."
@@ -1296,6 +1315,7 @@ pre { margin: 0; font-family: 'SF Mono', Monaco, 'Cascadia Code', 'Roboto Mono',
           (gethash "defaultPath" obj) (namestring (notebook-default-path))
           (gethash "notebookDir" obj) (namestring (notebook-directory))
           (gethash "preview" obj) (and (notebook-preview nb) t)
+          (gethash "view" obj) (if (eq (notebook-view nb) :report) "report" "edit")
           (gethash "source" obj) (or (notebook-source nb) "")
           (gethash "cells" obj) (coerce (mapcar #'notebook-cell->wire
                                                 (notebook-cell-list nb))
@@ -1459,14 +1479,20 @@ and lazily define cl-user::out so notebook cells can retrieve prior values with
         (let* ((outs (notebook-cell-outputs cell))
                (stdout (remove-if-not (lambda (o) (eq (cell-output-kind o) :stdout)) outs))
                (value (remove-if-not (lambda (o) (eq (cell-output-kind o) :value)) outs))
+               ;; A failed cell has an :error output and no value. Keep it last,
+               ;; after whatever the cell printed before it failed.
+               (errors (remove-if-not (lambda (o) (eq (cell-output-kind o) :error)) outs))
                (widgets (ignore-errors (notebook-widget-outputs)))
                (displayed (ignore-errors (notebook-displayed-outputs)))
                (rich (when value (ignore-errors (notebook-value-output "*")))))
           (setf (notebook-cell-outputs cell)
-                (append widgets stdout displayed value (when rich (list rich))))))
+                (append widgets stdout displayed value (when rich (list rich)) errors))))
       ;; Remember the value under its execution index so later cells can (out N),
       ;; where N is the [count] shown on the cell.
-      (when (eq (notebook-cell-kind cell) :code)
+      ;; A failed cell has no value of its own; * is still the previous cell's.
+      (when (and (eq (notebook-cell-kind cell) :code)
+                 (notany (lambda (o) (eq (cell-output-kind o) :error))
+                         (notebook-cell-outputs cell)))
         (ignore-errors (notebook-store-out (1+ *notebook-exec-counter*))))
       (setf exec-ms (round (* 1000 (- (get-internal-real-time) exec-ms))
                            internal-time-units-per-second)))
@@ -1551,12 +1577,14 @@ and lazily define cl-user::out so notebook cells can retrieve prior values with
     (loop for (k v) on kv by #'cddr when v do (setf (gethash k obj) v))
     obj))
 
-(defun notebook-save-from-wire (path title cells save-id)
+(defun notebook-save-from-wire (path title cells save-id &optional view)
   "Save the browser's notebook (CELLS) to PATH and return the reply message: a
    notebook-saved, or a notebook-error, each echoing SAVE-ID so the browser can
-   tell which save it answers."
+   tell which save it answers. VIEW is \"report\" when the notebook should
+   reopen in the report view."
   (handler-case
       (let ((nb (notebook-from-wire path title cells)))
+        (setf (notebook-view nb) (and (equal view "report") :report))
         (save-notebook nb path)
         (setf *current-notebook* nb)
         (%notebook-reply "notebook-saved"
@@ -1571,9 +1599,9 @@ and lazily define cl-user::out so notebook cells can retrieve prior values with
   "Send OBJ to CLIENT as JSON text."
   (hunchensocket:send-text-message client (com.inuoe.jzon:stringify obj)))
 
-(defun notebook-handle-save (client path title cells &optional save-id)
+(defun notebook-handle-save (client path title cells &optional save-id view)
   "Save the notebook the browser sent and answer CLIENT."
-  (%send-json client (notebook-save-from-wire path title cells save-id)))
+  (%send-json client (notebook-save-from-wire path title cells save-id view)))
 
 (defun notebook-handle-open (client thunk)
   "Open the notebook THUNK returns in CLIENT's browser, or report its error."
@@ -2140,9 +2168,9 @@ and lazily define cl-user::out so notebook cells can retrieve prior values with
         (browser-log "send-symbol-click-response: parsed=~S pkg-name=~S sym-name=~S"
                      parsed pkg-name sym-name)
         (unless pkg-name
-          ;; Symbol not found, just inspect it
-          (browser-log "send-symbol-click-response: package not found, falling back to send-inspection")
-          (send-inspection client symbol-string)
+          ;; Not a known symbol. A click must never evaluate arbitrary
+          ;; terminal text, so do nothing (ctrl+click still inspects).
+          (browser-log "send-symbol-click-response: package not found, ignoring click")
           (return-from send-symbol-click-response))
         ;; Send combined response with all panel data
         ;; Use get-symbol-info for consistent display with Symbol list clicks

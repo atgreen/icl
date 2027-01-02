@@ -36,6 +36,7 @@
   (backend-info nil)                        ; Description of the backend image
   (next-id 1 :type fixnum)                  ; Next cell id to hand out
   (cells (make-array 0 :adjustable t :fill-pointer 0))
+  (view nil)                                ; NIL (editing view) or :REPORT (reading view)
   (preview nil)                             ; T: opened from a URL, read-only until trusted
   (source nil))                             ; Where a preview came from (a URL string)
 
@@ -314,11 +315,14 @@
 
 (defun notebook->sexp (nb)
   "Serialize NB to a readable s-expression."
-  (list :iclnb 1
-        :title (notebook-title nb)
-        :backend-info (notebook-backend-info nb)
-        :next-id (notebook-next-id nb)
-        :cells (map 'list #'cell->sexp (notebook-cells nb))))
+  (list* :iclnb 1
+         :title (notebook-title nb)
+         :backend-info (notebook-backend-info nb)
+         :next-id (notebook-next-id nb)
+         ;; Only written when set, so notebooks that never used it are unchanged.
+         (append
+          (when (notebook-view nb) (list :view (notebook-view nb)))
+          (list :cells (map 'list #'cell->sexp (notebook-cells nb))))))
 
 (defun sexp->notebook (form)
   "Reconstruct a notebook from a serialized FORM."
@@ -326,7 +330,9 @@
     (error "Not an ICL notebook (expected an :iclnb form)."))
   (let ((nb (%make-notebook :title (getf form :title "Untitled")
                             :backend-info (getf form :backend-info)
-                            :next-id (getf form :next-id 1))))
+                            :next-id (getf form :next-id 1)
+                            ;; An unknown view opens in the editing view.
+                            :view (and (eq (getf form :view) :report) :report))))
     (dolist (cp (getf form :cells))
       (vector-push-extend (sexp->cell cp) (notebook-cells nb)))
     ;; Guarantee NEXT-ID never collides with a loaded cell id.
